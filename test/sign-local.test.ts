@@ -458,6 +458,43 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
     }
   });
 
+  it("refuses CFBundleShortVersionString mismatch against tag version with BUNDLE_VERSION_MISMATCH", DARWIN_ONLY, async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-ver-"));
+    try {
+      const repoDir = path.join(tmp, "fork-repo");
+      createLocalForkRepo({ repoDir, tag: "ck-ade-v0.1.16" });
+
+      const appStage = path.join(tmp, "stage");
+      const appPath = makeFakeAppBundle({
+        parentDir: appStage,
+        bundleId: "com.cloudkinetix.ade",
+        version: "9.9.9",
+      });
+      const archivePath = path.join(tmp, "wrong-version.zip");
+      createDittoArchive(appPath, archivePath);
+      const digest = await sha256File(archivePath);
+
+      await expectRefusal(
+        () =>
+          signLocal(
+            {
+              forkName: "ck-ade",
+              tag: "ck-ade-v0.1.16",
+              archivePath,
+              expectedSha256: digest,
+              outputDir: path.join(tmp, "out"),
+              repo: repoDir,
+              allowlistPath: ALLOWLIST_PATH,
+            },
+            makeMockSigningDeps(),
+          ),
+        "BUNDLE_VERSION_MISMATCH",
+      );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("refuses T3-named bundle inside archive with BRAND_MARKS_PRESENT before reading credentials", DARWIN_ONLY, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-brand-"));
     try {
@@ -645,7 +682,11 @@ describe("entitlements isolation and no-fork-code-execution", DARWIN_ONLY, () =>
 
     try {
       const appStage = path.join(tmp, "stage");
-      const appPath = makeFakeAppBundle({ parentDir: appStage, bundleId: "com.cloudkinetix.ade" });
+      const appPath = makeFakeAppBundle({
+        parentDir: appStage,
+        bundleId: "com.cloudkinetix.ade",
+        version: "0.1.16-local.1",
+      });
       const archivePath = path.join(tmp, "ck-ade.zip");
       createDittoArchive(appPath, archivePath);
       const digest = await sha256File(archivePath);
