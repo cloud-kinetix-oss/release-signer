@@ -1,9 +1,9 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { loadAllowlist, resolveFork, validateTag } from "./allowlist.ts";
+import { scrubSecretEnvVars } from "./env.ts";
 import { SignerRefusalError } from "./errors.ts";
-import { signCi, verifyWorkflowContext } from "./sign-ci.ts";
+import { signCi, verifyDispatchAndBuildSummary, verifyWorkflowContext } from "./sign-ci.ts";
 import { normalizeSha256 } from "./verify.ts";
 
 const DEFAULT_ALLOWLIST_PATH = path.resolve(import.meta.dirname, "..", "allowlist.yml");
@@ -12,7 +12,7 @@ const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
 function usage(): string {
   return [
     "Usage:",
-    "  sign-ci verify-context --fork <name> --tag <tag> --run-id <id> --digest <sha256> [--expected-main-sha <sha>]",
+    "  sign-ci verify-context --fork <name> --tag <tag> --run-id <id> --digest <sha256> [--expected-main-sha <sha>] [--fetch-fork-summary]",
     "  sign-ci sign           --fork <name> --tag <tag> --run-id <id> --digest <sha256> [--expected-main-sha <sha>]",
   ].join("\n");
 }
@@ -25,6 +25,15 @@ function requireEnv(name: string): string {
   return value;
 }
 
+function parseRunAttempt(raw: string | undefined): number | undefined {
+  if (!raw || raw.trim().length === 0) return undefined;
+  const parsed = Number(raw.trim());
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new SignerRefusalError("INVALID_INPUT", `invalid GITHUB_RUN_ATTEMPT: "${raw}"`);
+  }
+  return parsed;
+}
+
 function readWorkflowContextFromEnv(expectedMainSha?: string) {
   return {
     ref: process.env.GITHUB_REF ?? "",
@@ -34,6 +43,7 @@ function readWorkflowContextFromEnv(expectedMainSha?: string) {
     workflowRef: process.env.GITHUB_WORKFLOW_REF ?? "",
     signerRepo: process.env.GITHUB_REPOSITORY ?? "",
     expectedMainSha,
+    runAttempt: parseRunAttempt(process.env.GITHUB_RUN_ATTEMPT),
   };
 }
 
@@ -54,6 +64,7 @@ async function main(): Promise<void> {
       "run-id": { type: "string" },
       digest: { type: "string" },
       "expected-main-sha": { type: "string" },
+      "fetch-fork-summary": { type: "boolean", default: false },
       allowlist: { type: "string" },
     },
   });
@@ -73,6 +84,27 @@ async function main(): Promise<void> {
   const workflowContext = readWorkflowContextFromEnv(values["expected-main-sha"]);
 
   if (subcommand === "verify-context") {
+    if (values["fetch-fork-summary"]) {
+      const publicApiToken = process.env.GITHUB_TOKEN?.trim() || undefined;
+      scrubSecretEnvVars(["GITHUB_TOKEN"]);
+      const dispatcher = process.env.GITHUB_TRIGGERING_ACTOR?.trim() || process.env.GITHUB_ACTOR?.trim() || "unknown";
+      const summary = await verifyDispatchAndBuildSummary({
+        forkName: values.fork,
+        tag: values.tag,
+        forkRunId,
+        expectedSha256: values.digest,
+        dispatcher,
+        workflowContext,
+        publicApiToken,
+        allowlistPath,
+        stepSummaryPath: process.env.GITHUB_STEP_SUMMARY || undefined,
+      });
+      console.log(
+        `[verify-context] OK ref=${workflowContext.ref} fork=${summary.fork.name} commit=${summary.commitSha} compare=${summary.compare.status}`,
+      );
+      return;
+    }
+
     verifyWorkflowContext(workflowContext);
     const allowlist = loadAllowlist(allowlistPath);
     const fork = resolveFork(allowlist, values.fork);
@@ -84,23 +116,6 @@ async function main(): Promise<void> {
         `digest must be 64 hex characters, got "${values.digest}"`,
       );
     }
-
-    const summaryPath = process.env.GITHUB_STEP_SUMMARY;
-    if (summaryPath) {
-      const lines = [
-        "## Signing Request (Pre-Approval Verification)",
-        "",
-        `- **Fork:** \`${fork.name}\` (\`${fork.repo}\`)`,
-        `- **Tag:** \`${values.tag}\``,
-        `- **Fork run ID:** \`${forkRunId}\``,
-        `- **Expected archive SHA-256:** \`${normalizedDigest}\``,
-        `- **Dispatched by:** \`${process.env.GITHUB_TRIGGERING_ACTOR ?? process.env.GITHUB_ACTOR ?? "unknown"}\``,
-        `- **Signer workflow SHA:** \`${workflowContext.workflowSha}\``,
-        "",
-      ];
-      fs.appendFileSync(summaryPath, `${lines.join("\n")}\n`, "utf8");
-    }
-
     console.log(
       `[verify-context] OK ref=${workflowContext.ref} sha=${workflowContext.sha} fork=${fork.name} tag=${values.tag}`,
     );
@@ -109,7 +124,14 @@ async function main(): Promise<void> {
 
   if (subcommand === "sign") {
     const signerRunId = Number(requireEnv("GITHUB_RUN_ID"));
+    const runActor = process.env.GITHUB_ACTOR?.trim() || undefined;
     const dispatcher = process.env.GITHUB_TRIGGERING_ACTOR?.trim() || requireEnv("GITHUB_ACTOR");
+    const signerGithubToken = requireEnv("GITHUB_TOKEN");
+    const appId = requireEnv("SIGNER_APP_ID");
+    const appPrivateKeyPem = requireEnv("SIGNER_APP_KEY");
+    // Remove auth tokens from process.env immediately so child processes never inherit them.
+    scrubSecretEnvVars(["GITHUB_TOKEN", "SIGNER_APP_ID", "SIGNER_APP_KEY"]);
+
     await signCi({
       forkName: values.fork,
       tag: values.tag,
@@ -117,10 +139,11 @@ async function main(): Promise<void> {
       expectedSha256: values.digest,
       signerRunId,
       dispatcher,
+      runActor,
       workflowContext,
-      signerGithubToken: requireEnv("GITHUB_TOKEN"),
-      appId: requireEnv("SIGNER_APP_ID"),
-      appPrivateKeyPem: requireEnv("SIGNER_APP_KEY"),
+      signerGithubToken,
+      appId,
+      appPrivateKeyPem,
       allowlistPath,
       keychainPath: process.env.SIGNER_KEYCHAIN_PATH || undefined,
       stepSummaryPath: process.env.GITHUB_STEP_SUMMARY || undefined,

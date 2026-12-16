@@ -20,6 +20,13 @@ export interface GitHubRepository {
   readonly full_name: string;
   readonly private: boolean;
   readonly visibility?: string | undefined;
+  readonly default_branch: string;
+}
+
+export interface GitHubCompareResult {
+  readonly status: string;
+  readonly ahead_by: number;
+  readonly behind_by: number;
 }
 
 export interface GitHubWorkflowRun {
@@ -98,7 +105,7 @@ export class GitHubClient {
     urlPath: string,
     options: {
       readonly method?: string;
-      readonly token: string;
+      readonly token?: string | undefined;
       readonly body?: unknown;
       readonly allowNotFound?: boolean;
     },
@@ -108,8 +115,10 @@ export class GitHubClient {
       : `${this.#apiBaseUrl}${urlPath}`;
     const headers: Record<string, string> = {
       ...API_HEADERS_BASE,
-      Authorization: `Bearer ${options.token}`,
     };
+    if (options.token) {
+      headers.Authorization = `Bearer ${options.token}`;
+    }
     const init: RequestInit = {
       method: options.method ?? "GET",
       headers,
@@ -138,6 +147,10 @@ export class GitHubClient {
         "GITHUB_API_ERROR",
         `GitHub API ${options.method ?? "GET"} ${urlPath} returned HTTP ${response.status}: ${bodyText.slice(0, 300)}`,
       );
+    }
+
+    if (response.status === 204) {
+      return undefined;
     }
 
     return (await response.json()) as T;
@@ -184,6 +197,20 @@ export class GitHubClient {
     return tokenRes.token;
   }
 
+  async revokeInstallationToken(options: { readonly token: string }): Promise<void> {
+    try {
+      await this.#fetchImpl(`${this.#apiBaseUrl}/installation/token`, {
+        method: "DELETE",
+        headers: {
+          ...API_HEADERS_BASE,
+          Authorization: `Bearer ${options.token}`,
+        },
+      });
+    } catch {
+      // Best-effort revocation during cleanup; never mask a prior verification or signing error.
+    }
+  }
+
   async getRunApprovals(options: {
     readonly owner: string;
     readonly repo: string;
@@ -200,7 +227,7 @@ export class GitHubClient {
   async getRepository(options: {
     readonly owner: string;
     readonly repo: string;
-    readonly token: string;
+    readonly token?: string | undefined;
   }): Promise<GitHubRepository> {
     const data = await this.#requestJson<GitHubRepository>(
       `/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}`,
@@ -215,11 +242,32 @@ export class GitHubClient {
     return data;
   }
 
+  async compareCommits(options: {
+    readonly owner: string;
+    readonly repo: string;
+    readonly base: string;
+    readonly head: string;
+    readonly token?: string | undefined;
+  }): Promise<GitHubCompareResult> {
+    const basehead = `${encodeURIComponent(options.base)}...${encodeURIComponent(options.head)}`;
+    const data = await this.#requestJson<GitHubCompareResult>(
+      `/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}/compare/${basehead}`,
+      { token: options.token },
+    );
+    if (!data || typeof data.status !== "string") {
+      throw new SignerRefusalError(
+        "GITHUB_API_ERROR",
+        `compare ${options.base}...${options.head} returned an invalid response`,
+      );
+    }
+    return data;
+  }
+
   async getWorkflowRun(options: {
     readonly owner: string;
     readonly repo: string;
     readonly runId: number;
-    readonly token: string;
+    readonly token?: string | undefined;
   }): Promise<GitHubWorkflowRun> {
     const data = await this.#requestJson<GitHubWorkflowRun>(
       `/repos/${encodeURIComponent(options.owner)}/${encodeURIComponent(options.repo)}/actions/runs/${options.runId}`,
@@ -318,14 +366,28 @@ export class GitHubClient {
       });
     }
 
-    // GitHub redirects artifact downloads to pre-signed blob storage; never forward Authorization there.
+    // GitHub redirects artifact downloads to pre-signed blob storage; require HTTPS and never forward Authorization.
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get("location");
       if (!location) {
         throw new SignerRefusalError("GITHUB_API_ERROR", "artifact redirect response missing Location header");
       }
+      let parsedRedirect: URL;
       try {
-        response = await this.#fetchImpl(location, {
+        parsedRedirect = new URL(location);
+      } catch (err) {
+        throw new SignerRefusalError("GITHUB_API_ERROR", "artifact redirect Location is not a valid URL", {
+          cause: err,
+        });
+      }
+      if (parsedRedirect.protocol !== "https:") {
+        throw new SignerRefusalError(
+          "GITHUB_API_ERROR",
+          `refusing non-HTTPS artifact redirect protocol "${parsedRedirect.protocol}"`,
+        );
+      }
+      try {
+        response = await this.#fetchImpl(parsedRedirect.toString(), {
           method: "GET",
           redirect: "follow",
         });
