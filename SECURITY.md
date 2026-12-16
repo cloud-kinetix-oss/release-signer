@@ -2,7 +2,7 @@
 
 ## Reporting a Vulnerability
 
-Please report suspected vulnerabilities in `release-signer` or compromised release artifacts privately using GitHub Security Advisories on this repository. Do not open public issues for security bugs, signing bypasses, or credential exposures.
+Please report suspected vulnerabilities in `release-signer` or compromised release artifacts privately using GitHub's private vulnerability reporting on this repository (`Security` → `Advisories` → `Report a vulnerability`, i.e. `https://github.com/cloud-kinetix-oss/release-signer/security/advisories/new`). Do not open public issues or pull requests for security bugs, signing bypasses, or credential exposures.
 
 ## Threat Model & Trust Boundaries
 

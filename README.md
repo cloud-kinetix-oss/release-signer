@@ -6,37 +6,95 @@ Individual forks build unsigned `.app` bundles with zero signing secrets. `relea
 
 ## Modes
 
-One codebase serves two modes:
+Both modes share the exact same verification, signing, notarization, and packaging code (`src/pipeline.ts`):
 
-- **Local mode (`sign-local`)** — available now. A maintainer runs `sign-local` on a macOS machine with signing credentials stored in `pass` (`cloud-kinetix-oss/apple/*`). Used while forks are private or as a recorded break-glass path.
-- **CI mode** — enabled once forks and this repository are public. Triggered manually via `workflow_dispatch` (no dispatch credential in any fork) into a protected `signing` GitHub Environment deployed only from `main`.
+- **Local mode (`bin/sign-local`)** — a maintainer runs `sign-local` on a macOS machine with signing credentials read on demand from `pass` (`cloud-kinetix-oss/apple/*`). Used while forks are private or as a recorded break-glass path.
+- **CI mode (`.github/workflows/sign.yml` + `bin/sign-ci`)** — triggered manually via `workflow_dispatch` on `main` into the protected `signing` GitHub Environment on `macos-15`. Fetches the fork's unsigned `.app` artifact via a fork-scoped GitHub App installation token and uploads signed assets to the fork's **draft** GitHub Release without ever publishing it.
 
 ## Trust Rules
 
 1. **Never run fork code.**
    - `release-signer` never checks out a fork's working tree and never executes a fork's scripts, `package.json`, or `electron-builder` configuration.
-   - The fork's `.app` archive is treated strictly as untrusted data. Only a read-only `git ls-remote` tag lookup and the archive bytes are read.
-   - Signing and packaging use only dependencies pinned to exact versions in `pnpm-lock.yaml` (with `ignore-scripts=true` in `.npmrc`) plus macOS system tools (`ditto`, `plutil`, `lipo`, `codesign`, `xcrun`, `hdiutil`, `security`, `spctl`).
-   - Entitlements come exclusively from `allowlist.yml`. Any entitlements file shipped inside or alongside the fork archive is ignored, and the signed binary's embedded entitlements are re-read and verified to match `allowlist.yml` exactly.
+   - The fork's `.app` archive is treated strictly as untrusted data. Local mode performs only a read-only `git ls-remote` tag lookup; CI mode uses only the GitHub REST API and downloads the single unsigned `.app` artifact.
+   - Signing and packaging use only dependencies pinned to exact versions in `pnpm-lock.yaml` (`ignore-scripts=true` in `.npmrc`) plus macOS system tools (`ditto`, `plutil`, `lipo`, `codesign`, `xcrun`, `hdiutil`, `security`, `spctl`).
+   - Entitlements come exclusively from `allowlist.yml`. Any entitlements file shipped inside or alongside the fork archive is ignored, and embedded entitlements are read back post-sign and verified to match `allowlist.yml` exactly.
 
 2. **Two people in CI mode.**
-   - The `signing` Environment restricts deployments to `main` with administrator bypass turned off and requires approval from a reviewer on a two-person protected `main` branch.
-   - Because GitHub's built-in "prevent self-review" only checks who started the workflow run, CI mode explicitly checks `GET /actions/runs/{id}/approvals` and refuses if the approver matches either the tag pusher or the dispatcher.
-   - CI mode refuses private forks (tag protection rulesets require public repositories on GitHub Free).
+   - The `signing` Environment restricts deployments to `main` with administrator bypass disabled and requires a human reviewer.
+   - Before reading any secret, `sign.yml` verifies `github.ref == refs/heads/main`, `github.event_name == workflow_dispatch`, `github.workflow_sha == github.sha`, `github.workflow_ref`, and `origin/main == github.sha`.
+   - Because GitHub's built-in "prevent self-review" only checks who started the run, `sign-ci` queries `GET /repos/{owner}/{repo}/actions/runs/{run_id}/approvals` and refuses (`SELF_APPROVAL`) if any approver matches the workflow dispatcher or the fork tag pusher (`triggering_actor` / `actor`), and refuses (`APPROVAL_MISSING`) if no human approval exists.
+   - CI mode refuses private forks (`PRIVATE_FORK`) because GitHub Free tag protection rulesets require public repositories.
 
-3. **Ephemeral credentials in local mode.**
-   - Pre-signing checks (allowlist, tag pattern, tag commit lookup, SHA-256 digest, archive safety, symlink containment, `CFBundleIdentifier`, `arm64` architecture) all run before any credential is read from `pass`.
-   - The `.p12` identity is imported into a freshly created temporary keychain (`0600`) and never written to the login keychain. Both the temporary keychain and the `.p8` notary key file are deleted on exit or signal.
+3. **Ephemeral credentials and temporary keychain.**
+   - Every pre-signing check runs before any signing credential is loaded.
+   - Both modes import the `.p12` into a freshly created temporary keychain (`0600`) and never write to the login keychain. Local mode deletes it on exit/signal; CI mode deletes it both in-process and in a workflow `if: always()` step.
 
 4. **Fail closed, by name.**
-   - Every policy or verification failure exits with code `2` and prints `REFUSED [<CODE>]: <reason>`.
+   - Every policy or verification refusal exits with code `2` and prints `REFUSED [<CODE>]: <reason>`.
 
 ## Scope & Current Limitations
 
 - **macOS `arm64` only.** Intel (`x64`) builds, Windows/Linux signing, and standalone macOS CLI archives are out of scope.
 - **`ck-ade` passkeys.** `ck-ade` does not yet have a dedicated Developer ID provisioning profile, so `passkeyProvisioningProfile` is `null` in `allowlist.yml` and the in-app browser passkey backend stays disabled until a profile is issued and registered here.
 
-## Usage (`sign-local`)
+## Maintainer Setup (CI Mode)
+
+Because GitHub Free only enforces deployment environments and required reviewers on **public** repositories, both `release-signer` and every CI-signed fork must be public.
+
+### 1. Protect `main`
+
+Configure a repository ruleset on `main` in `release-signer`:
+
+- Require pull requests with **two-person review** (at least 1 approval from a reviewer other than the author, stale approvals dismissed).
+- Require the `CI` status check (`Typecheck, test, and secret scan`) to pass.
+- Disable force pushes, branch deletion, and bypass lists (no App bypass).
+
+### 2. Create the GitHub App ("Cloud Kinetix Release Signer")
+
+Create a dedicated org GitHub App used solely by `release-signer` (no dispatch credential ever lives in a fork):
+
+- **Installation scope:** install **only on allowlisted forks** (do **not** install on `release-signer`).
+- **Repository permissions:**
+  - `Actions`: **Read-only** (read fork workflow runs and download the unsigned `.app` artifact)
+  - `Contents`: **Read and write** (check repo visibility, resolve release tags, read draft releases, upload signed release assets)
+  - `Metadata`: **Read-only** (mandatory GitHub App default)
+- **Organization / Account permissions:** none.
+- **Webhooks:** disabled.
+
+At runtime, `sign-ci` mints a short-lived installation token narrowed to the single target fork repository and only `{ actions: "read", contents: "write" }`. Reading `release-signer`'s own run approvals uses the job's built-in `GITHUB_TOKEN` (`permissions: { actions: read, contents: read }`).
+
+### 3. Configure the `signing` Environment
+
+Create an Environment named `signing` in `release-signer`:
+
+- **Required reviewers:** add the authorized release reviewers (up to 6; outside collaborators with read access on `release-signer` are supported).
+- **Prevent self-review:** enabled.
+- **Allow administrators to bypass configured protection rules:** **OFF**.
+- **Deployment branches and tags:** **Selected branches** → `main` only.
+
+Add the following **Environment secrets** to `signing`:
+
+| Secret | Purpose |
+|---|---|
+| `CSC_P12_B64` | Base64-encoded Developer ID Application `.p12` (`A7W76D5VBG`) |
+| `CSC_P12_PASSWORD` | Password protecting the `.p12` archive |
+| `ASC_KEY_P8` | App Store Connect notarization API key (`.p8` PEM, Developer role) |
+| `ASC_KEY_ID` | App Store Connect notarization key ID |
+| `ASC_ISSUER_ID` | App Store Connect issuer UUID |
+| `SIGNER_APP_ID` | Numeric App ID of the Cloud Kinetix Release Signer GitHub App |
+| `SIGNER_APP_KEY` | Private key (`.pem`) of the Cloud Kinetix Release Signer GitHub App |
+
+### 4. Dispatching a CI Release
+
+1. A maintainer pushes a protected tag matching `tagPattern` (e.g. `ck-ade-v0.1.16`) on the public fork.
+2. The fork's `releaseWorkflow` builds the unsigned `arm64` `.app`, packs it with `ditto -c -k --keepParent`, uploads it as workflow artifact `artifactName` (`unsigned-app-mac-arm64`), prints its SHA-256 digest, and creates a **draft** GitHub Release for that tag.
+3. The tagger manually dispatches `Sign and Notarize macOS Release` (`sign.yml`) on `main` with `fork`, `tag`, `run_id`, and `digest`.
+4. `verify_dispatch` checks the ref, workflow SHA, allowlist, tag pattern, and digest shape and writes a summary for review.
+5. A **second** maintainer reviews the summary and approves the `signing` Environment deployment.
+6. `sign` verifies the fork is public, the run succeeded on `push` of the tag, the tag commit matches `head_sha`, the approver is neither the dispatcher nor the tag pusher, and the downloaded archive matches `digest`; then it signs, notarizes, staples, packages, and uploads the `.dmg`, `.zip`, `latest-mac.yml`, and `SHA256SUMS` to the fork's **draft** release.
+7. A maintainer re-verifies the draft release's assets against the signed `SHA256SUMS` summary and clicks Publish on the fork.
+
+## Local Mode Usage (`sign-local`)
 
 ### Prerequisites
 
@@ -59,8 +117,6 @@ pnpm test
 
 ### Archive an Unsigned `.app` and Sign Locally
 
-Pack the unsigned `.app` with `ditto` so symlinks and executable bits are preserved:
-
 ```bash
 ditto -c -k --keepParent "/path/to/Cloud Kinetix ADE.app" /tmp/ck-ade-unsigned.zip
 SHA=$(shasum -a 256 /tmp/ck-ade-unsigned.zip | awk '{print $1}')
@@ -81,31 +137,26 @@ Outputs written to `--output`:
 - `latest-mac.yml` (`electron-updater` manifest with base64 SHA-512 of the final `.zip` and `.dmg`)
 - `SHA256SUMS` (SHA-256 digests of the `.dmg`, `.zip`, and `latest-mac.yml`)
 
-Optional flags:
-
-- `--repo <path|url>`: local fork checkout/bare repo or remote URL for read-only `git ls-remote` tag resolution (defaults to `https://github.com/<allowlist.repo>.git`).
-- `--commit <sha>`: additionally require the resolved tag commit to match this 40-character SHA.
-- `--allowlist <path>`: alternate `allowlist.yml` path.
-
 ## Adding a Fork
 
-1. Open a pull request to `main` adding a new entry under `forks:` in [`allowlist.yml`](./allowlist.yml):
+1. Open a pull request to `main` adding an entry under `forks:` in [`allowlist.yml`](./allowlist.yml):
    - `repo`: GitHub `owner/name`
    - `bundleId`: exact `CFBundleIdentifier` the `.app` must declare
    - `appName`: macOS application display / DMG volume name
    - `artifactPrefix`: filename prefix for `.dmg` and `.zip`
    - `arch`: `"arm64"`
-   - `tagPattern` and `tagPrefix`: protected release tag glob and prefix (version after prefix must be valid semver)
+   - `tagPattern` and `tagPrefix`: protected release tag glob and prefix (suffix must be valid semver)
+   - `releaseWorkflow`: exact fork workflow path (e.g. `.github/workflows/release-mac.yml`)
+   - `artifactName`: exact workflow artifact name holding the `ditto` `.app` archive
    - `entitlements`: minimal list of hardened-runtime entitlement keys required by the app
-   - `passkeyProvisioningProfile`: `null` (or registered profile configuration once supported)
-2. Ensure two-person PR review approves the `allowlist.yml` change before merge.
-3. Configure the fork's release workflow to build an unsigned `arm64` `.app`, pack it with `ditto -c -k --keepParent`, and publish the archive digest without holding any signing secrets.
+   - `passkeyProvisioningProfile`: `null` (until provisioning profiles are supported)
+2. Install the Cloud Kinetix Release Signer GitHub App on the fork (`actions: read`, `contents: write`).
+3. Merge via two-person PR review.
 
 ## Rotating or Revoking Credentials
 
-See [`SECURITY.md`](./SECURITY.md) for the full incident response, rotation, expiry, break-glass, and offboarding procedures:
+See [`SECURITY.md`](./SECURITY.md) for the full leak response, notary key rotation, certificate expiry (2028-01-15, renew 60 days prior), break-glass local signing, and maintainer offboarding (GitHub **and** App Store Connect) procedures.
 
-- **Notary API key rotation:** Create a new App Store Connect API key (Developer role), update `asc-notary-key.p8` and `asc-notary-key-id` in `pass` and the CI `signing` Environment, run a test notarization, then revoke the old key in App Store Connect.
-- **Certificate renewal:** The current Developer ID Application certificate (`A7W76D5VBG`) expires **2028-01-15**. Begin renewal at least **60 days before expiry** (2027-11-16).
-- **Compromise / revocation:** Revoke the compromised Developer ID certificate immediately in Apple Developer Portal (Account Holder) and remove it from the CI `signing` Environment and `pass`. See `SECURITY.md` for how Apple handles timestamps on already-shipped builds vs revoked certificates.
-- **Maintainer offboarding:** Remove the person from the fork's collaborators, the `signing` Environment reviewers, **and** App Store Connect / Apple Developer Portal (Certificates, Identifiers & Profiles) if they held Apple portal access.
+## License
+
+[MIT](./LICENSE) — Copyright (c) 2026 Cloud Kinetix Inc.
