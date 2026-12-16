@@ -1,0 +1,43 @@
+# Forbidden upstream T3 Code brand asset SHA-256 digests (ref: v0.1.16)
+# Generated with: node scripts/refresh-forbidden-assets.ts --repo <upstream-repo> --ref v0.1.16
+# Includes raw upstream assets/ files plus deterministic macOS .icns and 512px icons derived from *-macos-1024.png.
+a24a330d4f54798d1fa11f6decc1a300c1079caba13090376ee095e444c3555c  assets/dev/app-icon.icon/Assets/annotations.svg
+9e1a20813a22f651978d6d3fc3cc6a9b9785538c0a3b634b94977b0026cae9f0  assets/dev/app-icon.icon/Assets/background.svg
+47f4843215db64e8acd7f235c7f7edee468aaaaf4a04d7dc08325e500ab9ab19  assets/dev/app-icon.icon/Assets/text.svg
+d4c51fecaac2557d494f4fa30db42d56dc9b0fa7c0ee1e24aaede856f0924ac8  assets/dev/blueprint-ios-1024.png
+af81af88788b6c90ccb974616a07e5f920885ecdafa34de67cf174e689673ea9  assets/dev/blueprint-macos-1024.png
+b932dece53c213892847cc577b4463d22207b51eb1a8a5820e102b5150431076  derived:assets/dev/blueprint-macos-1024.png#icns
+062b05310d042914aadc8513756d4b14e331bb4862783e43fc91af37126ce698  derived:assets/dev/blueprint-macos-1024.png#512px
+228b329158b3c1a83a2fa1a2188ff7fd445bf7da022e191aac0af6301cc141c5  derived:assets/dev/blueprint-macos-1024.png#icns-ic09
+4943ac41cc004f826c95d6da34e0b04c387cf54982fc424ba3da8b68dc4598db  assets/dev/blueprint-web-apple-touch-180.png
+347273f37a0bcdc0e9b168ff1252a33ad297271f5a84ad412c18c5e5ede8f450  assets/dev/blueprint-web-favicon-16x16.png
+25f17fd73b3ecdebf05609b7f7625b824f490e017147ed56dc1dcb85251754e4  assets/dev/blueprint-web-favicon-32x32.png
+7fdcd08e83aedc4fc0d15a015a171b7bbd6025d37b2861e6ceb29a571813a91a  assets/dev/blueprint-web-favicon.ico
+739c4be276931776259477715c1c4b0d1f0da56ec7f1c05cc04fc5eec13f1d70  assets/dev/blueprint-web-icon-192x192.png
+5220baf09c460ff95cabcc5f25d77ce532f73bd03df0fe5e41506f20bb1c310d  assets/dev/blueprint-web-icon-512x512.png
+98c0d91226cb253e421898c263c724f9bf2520a0983fc94052495ce184de9715  assets/nightly/app-icon.icon/Assets/background.svg
+ec7e5c1b807e42fbda6b7bb4e4974f31668157e389f522bf4885b357a8ec9596  assets/nightly/app-icon.icon/Assets/cloud-lower-left.svg
+e90f86b99e3126891caae7225cc0800d0a9efc7b3c216ab5cbce1a6586885111  assets/nightly/app-icon.icon/Assets/cloud-upper-right.svg
+7e59b6394016ef83ed1e946847769e01bf36d4062c5c5af2577fd3e228285fd9  assets/nightly/nightly-ios-1024.png
+f6039d9905a16ab1ac0c473b9abd1e3b778f139c783de3acbfb655632a75833c  assets/nightly/nightly-macos-1024.png
+a6146b8533a26e5f0656f795704ebc6dffe4a3791920f7dfa3493cc079a8ce87  derived:assets/nightly/nightly-macos-1024.png#icns
+2955afa5bb0ad6db0701359b3433d0039e7eab16dfdbf39bf0e9c69a0500a514  derived:assets/nightly/nightly-macos-1024.png#512px
+6a0d0f43ad0b34a30b37dc8fb0ec3570dd4426853bc4e7558863770399b01b2b  derived:assets/nightly/nightly-macos-1024.png#icns-ic09
+0b2e0bdd72508db0a5f475da22cfa603b0c1710c06cb411eaa5656fe5a39c495  assets/nightly/nightly-web-apple-touch-180.png
+7690419d25fb1b66520ee670742888557baac73c52de209228f9db82ca7d12ea  assets/nightly/nightly-web-favicon-16x16.png
+56a867bb173cee4e331cd434be4eaed632edcf1eff4208edbb5ed9bc2e7a5c8d  assets/nightly/nightly-web-favicon-32x32.png
+e5bbd356347235456e424603fd0a7c0813d8cc6dd70bb9a82ca20f117e38a6f7  assets/nightly/nightly-web-favicon.ico
+29cd36f845a07695a6dc3320c11ef823d9691e34f049cd9660202e3bb1c98dd0  assets/nightly/nightly-web-icon-192x192.png
+5c14507f3b5836f2f59f2a89af5a33f8736487800c65b1d78c9d371b626d9489  assets/nightly/nightly-web-icon-512x512.png
+403e874556ffbecee8d1b2b5d612a874303fac791212a261bb3bd1b71d83e78d  assets/prod/black-ios-1024.png
+f169d0a3bbcec493dd8aaa9e7afba6aff90b4f18c9d9b0e48c3c4d12d7c5d1e5  assets/prod/black-macos-1024.png
+38633099999c2b73f0865072c05d6a24ad030d01068d2e41c256c31715cda004  derived:assets/prod/black-macos-1024.png#icns
+a2d83a4b6307241fe448935c983e94fc2baeb8e6538bed7a6f0aaae6db7d2664  derived:assets/prod/black-macos-1024.png#512px
+21d2bfac89d60eb95f7409ce2588491ab331c1caab0734c5bf330df309ea19ec  derived:assets/prod/black-macos-1024.png#icns-ic09
+fbceddbceeb75136fb8e2c702cf0fe459d153b629abbda6262a63d7c4c65e673  assets/prod/logo.svg
+0a380d584db609cff025d0b99965062358021378f2102cf37196c616e444d1c8  assets/prod/t3-black-web-apple-touch-180.png
+07792ad6e3f37735622e6c6077ff4e0b1f8d0a0e6f7822927f27521ff6a15781  assets/prod/t3-black-web-favicon-16x16.png
+e37b0f916fbc3c536206e64e1f865a1578374b575d2b7d7dc2968173d407b3b3  assets/prod/t3-black-web-favicon-32x32.png
+4512bba57cc8358616bdc10ada3890ddc15ddc74da41db117fa4275407781db4  assets/prod/t3-black-web-favicon.ico
+a96f75ed8b084f7753251df69e57dbad26bbdc35b70db0380379dd5d785cc2f9  assets/prod/t3-black-web-icon-192x192.png
+8eaf06fcb61e2dc07c9bd028e8914e98c9e8cbef1b073cbf30be3f3c7d8483e9  assets/prod/t3-black-web-icon-512x512.png
