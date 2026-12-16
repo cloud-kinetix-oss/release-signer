@@ -224,6 +224,12 @@ export async function verifyDispatchAndBuildSummary(
 
   const allowlist = loadAllowlist(options.allowlistPath ?? DEFAULT_ALLOWLIST_PATH);
   const fork = resolveFork(allowlist, options.forkName);
+  if (fork.localOnly || !fork.releaseWorkflow || !fork.artifactName) {
+    throw new SignerRefusalError(
+      "LOCAL_ONLY_FORK",
+      `fork "${fork.name}" is local-only and cannot be signed in CI mode`,
+    );
+  }
   validateTag(fork, options.tag);
 
   if (!Number.isInteger(options.forkRunId) || options.forkRunId <= 0) {
@@ -392,6 +398,12 @@ export async function signCi(options: SignCiOptions, deps: SignCiDeps = {}): Pro
   // Step 2: Validate allowlist, fork, tag, run ID, and digest shape.
   const allowlist = loadAllowlist(allowlistPath);
   const fork = resolveFork(allowlist, options.forkName);
+  if (fork.localOnly || !fork.releaseWorkflow || !fork.artifactName) {
+    throw new SignerRefusalError(
+      "LOCAL_ONLY_FORK",
+      `fork "${fork.name}" is local-only and cannot be signed in CI mode`,
+    );
+  }
   const version = validateTag(fork, options.tag);
 
   if (!Number.isInteger(options.forkRunId) || options.forkRunId <= 0) {

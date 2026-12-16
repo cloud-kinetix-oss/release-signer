@@ -11,8 +11,9 @@ export interface ForkConfig {
   readonly arch: "arm64";
   readonly tagPattern: string;
   readonly tagPrefix: string;
-  readonly releaseWorkflow: string;
-  readonly artifactName: string;
+  readonly localOnly: boolean;
+  readonly releaseWorkflow: string | null;
+  readonly artifactName: string | null;
   readonly entitlements: readonly string[];
   readonly extraForbiddenAssetHashes: readonly string[];
   readonly passkeyProvisioningProfile: null;
@@ -39,6 +40,7 @@ const ALLOWED_FORK_KEYS = new Set([
   "arch",
   "tagPattern",
   "tagPrefix",
+  "localOnly",
   "releaseWorkflow",
   "artifactName",
   "entitlements",
@@ -128,18 +130,36 @@ export function parseAllowlist(yamlText: string): Allowlist {
 
     const tagPattern = requireString(entry, "tagPattern", ctx);
     const tagPrefix = requireString(entry, "tagPrefix", ctx);
-    const releaseWorkflow = requireString(entry, "releaseWorkflow", ctx);
-    if (!/^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/u.test(releaseWorkflow)) {
-      throw new SignerRefusalError(
-        "ALLOWLIST_INVALID",
-        `${ctx}.releaseWorkflow must be under .github/workflows/: ${releaseWorkflow}`,
-      );
+
+    let localOnly = false;
+    if (entry.localOnly !== undefined) {
+      if (typeof entry.localOnly !== "boolean") {
+        throw new SignerRefusalError("ALLOWLIST_INVALID", `${ctx}.localOnly must be a boolean`);
+      }
+      localOnly = entry.localOnly;
     }
-    const artifactName = requireString(entry, "artifactName", ctx);
-    if (!/^[A-Za-z0-9._-]+$/u.test(artifactName)) {
+
+    let releaseWorkflow: string | null = null;
+    let artifactName: string | null = null;
+    if (!localOnly) {
+      releaseWorkflow = requireString(entry, "releaseWorkflow", ctx);
+      if (!/^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/u.test(releaseWorkflow)) {
+        throw new SignerRefusalError(
+          "ALLOWLIST_INVALID",
+          `${ctx}.releaseWorkflow must be under .github/workflows/: ${releaseWorkflow}`,
+        );
+      }
+      artifactName = requireString(entry, "artifactName", ctx);
+      if (!/^[A-Za-z0-9._-]+$/u.test(artifactName)) {
+        throw new SignerRefusalError(
+          "ALLOWLIST_INVALID",
+          `${ctx}.artifactName contains unsafe characters: ${artifactName}`,
+        );
+      }
+    } else if (entry.releaseWorkflow !== undefined || entry.artifactName !== undefined) {
       throw new SignerRefusalError(
         "ALLOWLIST_INVALID",
-        `${ctx}.artifactName contains unsafe characters: ${artifactName}`,
+        `${ctx} is localOnly and must not declare releaseWorkflow or artifactName`,
       );
     }
 
@@ -190,6 +210,7 @@ export function parseAllowlist(yamlText: string): Allowlist {
       arch: "arm64",
       tagPattern,
       tagPrefix,
+      localOnly,
       releaseWorkflow,
       artifactName,
       entitlements,

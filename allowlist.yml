@@ -22,3 +22,19 @@ forks:
     # Stated limitation: ck-ade has no Developer ID provisioning profile yet, so the
     # in-app browser passkey backend stays disabled until a dedicated profile is issued.
     passkeyProvisioningProfile: null
+
+  signer-selftest:
+    repo: cloud-kinetix-oss/release-signer
+    bundleId: com.cloudkinetix.signer-selftest
+    appName: Signer Selftest
+    artifactPrefix: Signer-Selftest
+    arch: arm64
+    tagPattern: "selftest-v*"
+    tagPrefix: "selftest-v"
+    # Local-only self-test fixture (selftest/); refused in CI mode and never usable for a fork artifact.
+    localOnly: true
+    entitlements:
+      - com.apple.security.cs.allow-jit
+      - com.apple.security.cs.allow-unsigned-executable-memory
+      - com.apple.security.cs.disable-library-validation
+    passkeyProvisioningProfile: null
