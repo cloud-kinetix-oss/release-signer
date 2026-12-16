@@ -14,6 +14,7 @@ export interface ForkConfig {
   readonly releaseWorkflow: string;
   readonly artifactName: string;
   readonly entitlements: readonly string[];
+  readonly extraForbiddenAssetHashes: readonly string[];
   readonly passkeyProvisioningProfile: null;
 }
 
@@ -29,6 +30,21 @@ const BUNDLE_ID_PATTERN = /^[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+$/u;
 const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u;
 const TEAM_ID_PATTERN = /^[A-Z0-9]{10}$/u;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u;
+const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/u;
+const ALLOWED_FORK_KEYS = new Set([
+  "repo",
+  "bundleId",
+  "appName",
+  "artifactPrefix",
+  "arch",
+  "tagPattern",
+  "tagPrefix",
+  "releaseWorkflow",
+  "artifactName",
+  "entitlements",
+  "extraForbiddenAssetHashes",
+  "passkeyProvisioningProfile",
+]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -81,6 +97,14 @@ export function parseAllowlist(yamlText: string): Allowlist {
     }
 
     const ctx = `forks.${name}`;
+    for (const key of Object.keys(entry)) {
+      if (!ALLOWED_FORK_KEYS.has(key)) {
+        throw new SignerRefusalError(
+          "ALLOWLIST_INVALID",
+          `${ctx}.${key} is not an allowed fork configuration key`,
+        );
+      }
+    }
     const repo = requireString(entry, "repo", ctx);
     if (!REPO_PATTERN.test(repo)) {
       throw new SignerRefusalError("ALLOWLIST_INVALID", `${ctx}.repo must be owner/name: ${repo}`);
@@ -131,6 +155,25 @@ export function parseAllowlist(yamlText: string): Allowlist {
       entitlements.push(item);
     }
 
+    const extraForbiddenAssetHashes: string[] = [];
+    if (entry.extraForbiddenAssetHashes !== undefined) {
+      if (!Array.isArray(entry.extraForbiddenAssetHashes)) {
+        throw new SignerRefusalError(
+          "ALLOWLIST_INVALID",
+          `${ctx}.extraForbiddenAssetHashes must be a list of SHA-256 hex digests`,
+        );
+      }
+      for (const item of entry.extraForbiddenAssetHashes) {
+        if (typeof item !== "string" || !SHA256_HEX_PATTERN.test(item.trim().toLowerCase())) {
+          throw new SignerRefusalError(
+            "ALLOWLIST_INVALID",
+            `${ctx}.extraForbiddenAssetHashes may only add valid 64-hex SHA-256 digests, got: ${String(item)}`,
+          );
+        }
+        extraForbiddenAssetHashes.push(item.trim().toLowerCase());
+      }
+    }
+
     if (entry.passkeyProvisioningProfile !== null && entry.passkeyProvisioningProfile !== undefined) {
       throw new SignerRefusalError(
         "ALLOWLIST_INVALID",
@@ -150,6 +193,7 @@ export function parseAllowlist(yamlText: string): Allowlist {
       releaseWorkflow,
       artifactName,
       entitlements,
+      extraForbiddenAssetHashes,
       passkeyProvisioningProfile: null,
     };
   }

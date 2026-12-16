@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { renderEntitlementsPlist, type ForkConfig } from "./allowlist.ts";
+import { loadForbiddenAssetHashes, verifyNoBrandMarks } from "./brand.ts";
 import type { SigningCredentials } from "./credentials.ts";
 import { withTemporaryKeychain, type TemporaryKeychainHandle } from "./keychain.ts";
 import {
@@ -39,6 +40,7 @@ export interface SignAndPackageOptions {
   readonly expectedSha256: string;
   readonly outputDir: string;
   readonly keychainPath?: string | undefined;
+  readonly forbiddenAssetsPath?: string | undefined;
   readonly loadCredentials: () => Promise<SigningCredentials>;
 }
 
@@ -88,6 +90,21 @@ export async function signAndPackageArchive(
       verifyArch: deps.verifyArch ?? true,
     });
     log(`[verify] bundle ${path.basename(bundle.appPath)} has CFBundleIdentifier=${bundle.bundleId}`);
+
+    const forbiddenHashes = loadForbiddenAssetHashes(
+      options.forbiddenAssetsPath,
+      fork.extraForbiddenAssetHashes,
+    );
+    verifyNoBrandMarks({
+      appPath: bundle.appPath,
+      bundleId: bundle.bundleId,
+      bundleName: bundle.bundleName,
+      bundleDisplayName: bundle.bundleDisplayName,
+      executableName: bundle.executableName,
+      iconFile: bundle.iconFile,
+      forbiddenHashes,
+    });
+    log(`[verify] brand check passed (${forbiddenHashes.size} forbidden asset hashes)`);
 
     const entitlementsPath = path.join(workDir, "entitlements.plist");
     fs.writeFileSync(entitlementsPath, renderEntitlementsPlist(fork.entitlements), { mode: 0o600 });

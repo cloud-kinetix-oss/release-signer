@@ -15,9 +15,11 @@ export interface VerifiedBundle {
   readonly appPath: string;
   readonly bundleId: string;
   readonly bundleName: string;
+  readonly bundleDisplayName: string;
   readonly bundleVersion: string;
   readonly executableName: string;
   readonly executablePath: string;
+  readonly iconFile: string;
 }
 
 export async function sha256File(filePath: string): Promise<string> {
@@ -383,15 +385,21 @@ export async function extractAndVerifyBundle(options: {
     typeof plistJson.CFBundleName === "string" && plistJson.CFBundleName.length > 0
       ? plistJson.CFBundleName
       : fork.appName;
+  const bundleDisplayName =
+    typeof plistJson.CFBundleDisplayName === "string" ? plistJson.CFBundleDisplayName : "";
   const bundleVersion =
     typeof plistJson.CFBundleShortVersionString === "string" ? plistJson.CFBundleShortVersionString : "";
+  const iconFile =
+    typeof plistJson.CFBundleIconFile === "string" ? plistJson.CFBundleIconFile : "";
 
   return {
     appPath,
     bundleId,
     bundleName,
+    bundleDisplayName,
     bundleVersion,
     executableName,
     executablePath,
+    iconFile,
   };
 }
