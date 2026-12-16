@@ -1,0 +1,195 @@
+name: Sign macOS release
+
+on:
+  workflow_dispatch:
+    inputs:
+      fork:
+        description: "Allowlisted fork name from allowlist.yml (e.g. ck-ade)"
+        required: true
+        type: string
+      tag:
+        description: "Protected release tag on the fork (e.g. ck-ade-v0.1.16)"
+        required: true
+        type: string
+      run_id:
+        description: "Numeric workflow run ID of the fork's release build"
+        required: true
+        type: string
+      digest:
+        description: "Expected SHA-256 hex digest of the ditto-archived unsigned .app zip"
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: sign-${{ inputs.fork }}-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  verify_dispatch:
+    name: Verify dispatch inputs (pre-approval)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check ref and workflow SHA before checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "REFUSED [WRONG_EVENT]: expected workflow_dispatch, got ${GITHUB_EVENT_NAME}" >&2
+            exit 2
+          fi
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "REFUSED [WRONG_REF]: expected refs/heads/main, got ${GITHUB_REF}" >&2
+            exit 2
+          fi
+          expected_wf_ref="${GITHUB_REPOSITORY}/.github/workflows/sign.yml@refs/heads/main"
+          if [[ "${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}" || "${GITHUB_WORKFLOW_REF}" != "${expected_wf_ref}" ]]; then
+            echo "REFUSED [WORKFLOW_SHA_MISMATCH]: workflow SHA/ref does not match main" >&2
+            exit 2
+          fi
+
+      - name: Checkout signer at exact SHA
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Verify context, allowlist, tag, and digest shape
+        shell: bash
+        env:
+          INPUT_FORK: ${{ inputs.fork }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_DIGEST: ${{ inputs.digest }}
+        run: |
+          set -euo pipefail
+          main_sha="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | awk '{print $1}')"
+          ./bin/sign-ci verify-context \
+            --fork "$INPUT_FORK" \
+            --tag "$INPUT_TAG" \
+            --run-id "$INPUT_RUN_ID" \
+            --digest "$INPUT_DIGEST" \
+            --expected-main-sha "$main_sha"
+
+  sign:
+    name: Sign, notarize, and upload to draft release
+    needs: [verify_dispatch]
+    runs-on: macos-15
+    environment: signing
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - name: Verify ref and workflow SHA before reading any secret
+        id: guard
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]]; then
+            echo "REFUSED [WRONG_EVENT]: expected workflow_dispatch, got ${GITHUB_EVENT_NAME}" >&2
+            exit 2
+          fi
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "REFUSED [WRONG_REF]: expected refs/heads/main, got ${GITHUB_REF}" >&2
+            exit 2
+          fi
+          expected_wf_ref="${GITHUB_REPOSITORY}/.github/workflows/sign.yml@refs/heads/main"
+          if [[ "${GITHUB_WORKFLOW_SHA}" != "${GITHUB_SHA}" || "${GITHUB_WORKFLOW_REF}" != "${expected_wf_ref}" ]]; then
+            echo "REFUSED [WORKFLOW_SHA_MISMATCH]: workflow SHA/ref does not match main" >&2
+            exit 2
+          fi
+          main_sha="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" refs/heads/main | awk '{print $1}')"
+          if [[ -z "${main_sha}" || "${main_sha}" != "${GITHUB_SHA}" ]]; then
+            echo "REFUSED [WORKFLOW_SHA_MISMATCH]: GITHUB_SHA (${GITHUB_SHA}) != origin/main (${main_sha:-<empty>})" >&2
+            exit 2
+          fi
+          echo "main_sha=${main_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout signer at exact SHA
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@fc06bc1257f339d1d5d8b3a19a8cae5388b55320 # v4.4.0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install pinned dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Re-verify workflow context before touching secrets
+        shell: bash
+        env:
+          INPUT_FORK: ${{ inputs.fork }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_DIGEST: ${{ inputs.digest }}
+          EXPECTED_MAIN_SHA: ${{ steps.guard.outputs.main_sha }}
+        run: |
+          set -euo pipefail
+          ./bin/sign-ci verify-context \
+            --fork "$INPUT_FORK" \
+            --tag "$INPUT_TAG" \
+            --run-id "$INPUT_RUN_ID" \
+            --digest "$INPUT_DIGEST" \
+            --expected-main-sha "$EXPECTED_MAIN_SHA"
+
+      - name: Verify, sign, notarize, package, and upload to draft release
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          SIGNER_APP_ID: ${{ secrets.SIGNER_APP_ID }}
+          SIGNER_APP_KEY: ${{ secrets.SIGNER_APP_KEY }}
+          CSC_P12_B64: ${{ secrets.CSC_P12_B64 }}
+          CSC_P12_PASSWORD: ${{ secrets.CSC_P12_PASSWORD }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          SIGNER_KEYCHAIN_PATH: ${{ runner.temp }}/release-signer-${{ github.run_id }}.keychain-db
+          INPUT_FORK: ${{ inputs.fork }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN_ID: ${{ inputs.run_id }}
+          INPUT_DIGEST: ${{ inputs.digest }}
+          EXPECTED_MAIN_SHA: ${{ steps.guard.outputs.main_sha }}
+        run: |
+          set -euo pipefail
+          ./bin/sign-ci sign \
+            --fork "$INPUT_FORK" \
+            --tag "$INPUT_TAG" \
+            --run-id "$INPUT_RUN_ID" \
+            --digest "$INPUT_DIGEST" \
+            --expected-main-sha "$EXPECTED_MAIN_SHA"
+
+      - name: Delete temporary keychain and signing scratch files
+        if: always()
+        shell: bash
+        env:
+          SIGNER_KEYCHAIN_PATH: ${{ runner.temp }}/release-signer-${{ github.run_id }}.keychain-db
+        run: |
+          set -euo pipefail
+          security delete-keychain "$SIGNER_KEYCHAIN_PATH" 2>/dev/null || true
+          rm -f "$SIGNER_KEYCHAIN_PATH"
+          rm -rf "${RUNNER_TEMP}"/release-signer-* "${TMPDIR:-/tmp}"/release-signer-*
