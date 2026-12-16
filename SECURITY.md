@@ -1,0 +1,91 @@
+# Security Policy
+
+## Reporting a Vulnerability
+
+Please report suspected vulnerabilities in `release-signer` or compromised release artifacts privately using GitHub Security Advisories on this repository. Do not open public issues for security bugs, signing bypasses, or credential exposures.
+
+## Threat Model & Trust Boundaries
+
+`release-signer` isolates Cloud Kinetix Inc's Developer ID Application signing identity (`A7W76D5VBG`) and App Store Connect notarization key from individual open-source forks.
+
+### Enforced Invariants
+
+Before any signing credential is accessed, `release-signer` verifies:
+
+1. **Allowlist membership:** The requested fork exists in `allowlist.yml` and passes strict schema validation.
+2. **Tag & commit binding:** The release tag matches the fork's allowlisted pattern, carries a valid semver suffix, and resolves via read-only `git ls-remote` (with hooks and fsmonitor disabled) to a real commit (and expected SHA when specified).
+3. **Archive integrity:** The unsigned `.app` archive matches the expected SHA-256 digest before extraction.
+4. **Archive safety:** Zip entries are checked for absolute paths and `..` traversal before `ditto` extraction; extracted `.app` bundles are walked with `lstat` to block any symlink resolving outside the `.app` root.
+5. **Bundle identity & architecture:** `Contents/Info.plist` is parsed via `plutil` and `CFBundleIdentifier` must equal the allowlisted `bundleId`; the main executable must exist and include `arm64`.
+6. **Zero fork code execution:** No fork checkout, build script, `package.json`, or `electron-builder` config is ever read or executed.
+7. **Signer-owned entitlements:** Entitlements are rendered solely from `allowlist.yml`. After signing with hardened runtime, embedded entitlements are read back via `codesign -d --entitlements - --xml` and verified to match `allowlist.yml` exactly.
+
+### Additional CI Mode Controls
+
+When operating in public CI mode:
+
+- Deployments to the `signing` Environment are restricted to `main` (protected by a two-person PR ruleset) with administrator bypass disabled.
+- The workflow checks its own `github.ref` and workflow SHA before accessing secrets.
+- The signer verifies the approval actor against the fork tag pusher and workflow dispatcher and refuses self-approval.
+- Private forks are refused because tag protection rulesets require public repositories on GitHub Free.
+- Draft GitHub Releases remain drafts until a human re-verifies the draft's uploaded assets against the signed `SHA256SUMS` and publishes manually.
+
+## Verifying a Signed Release
+
+End users and maintainers can verify downloaded macOS releases locally:
+
+```bash
+# 1. Verify archive and manifest checksums
+shasum -a 256 -c SHA256SUMS
+
+# 2. Verify DMG signature and notarization ticket
+codesign --verify --strict Cloud-Kinetix-ADE-<version>-arm64.dmg
+xcrun stapler validate Cloud-Kinetix-ADE-<version>-arm64.dmg
+
+# 3. Verify the extracted .app signature, Gatekeeper assessment, and staple
+codesign --verify --deep --strict --verbose=2 "Cloud Kinetix ADE.app"
+spctl -a -vvv -t exec "Cloud Kinetix ADE.app"
+xcrun stapler validate "Cloud Kinetix ADE.app"
+```
+
+`spctl` must report `accepted` and `source=Notarized Developer ID`.
+
+## Credential Lifecycle & Incident Response
+
+### Leak / Compromise Response
+
+If the Developer ID private key or `.p12` password is ever suspected of exposure:
+
+1. **Freeze signing immediately:** Remove secrets from the `signing` Environment and disable the signing workflow.
+2. **Revoke the certificate:** The Apple Developer Account Holder revokes the compromised Developer ID Application certificate in the Apple Developer Portal (Certificates, Identifiers & Profiles).
+3. **Impact on already-shipped apps:**
+   - Apple's revocation can be dated or immediate; if revoked as compromised, Gatekeeper will block binaries signed with that certificate (or signed after the revocation timestamp) on online Macs, and Apple may revoke notarization tickets for compromised builds.
+   - Communicate clearly to users and cut fresh releases once a new certificate is issued.
+4. **Rotate the notary key** as a precaution and audit GitHub Actions logs and App Store Connect notarization submission history for unauthorized submissions.
+5. **Re-issue and re-seed:** Mint a replacement Developer ID Application certificate (tracking Apple's per-team cap), store it in `pass` and the CI `signing` Environment, and update this document's expiry date.
+
+### Notary API Key Rotation
+
+1. Create a new App Store Connect API key (Developer role) in App Store Connect.
+2. Update `asc-notary-key.p8` and `asc-notary-key-id` in `pass` and the `signing` Environment.
+3. Prove the new key with a local or test notarization run.
+4. Revoke the previous API key in App Store Connect.
+
+### Certificate Expiry & Renewal
+
+- Current Developer ID Application certificate (`A7W76D5VBG`) expires **2028-01-15**.
+- Schedule renewal **60 days before expiry (2027-11-16)** so a replacement certificate is issued, tested, and deployed before expiration.
+
+### Break-Glass Signing
+
+When CI mode's two-person approval cannot complete because one approver is unavailable for an urgent security release:
+
+1. The available maintainer builds and verifies the release locally using `sign-local` on a trusted Mac.
+2. Record the break-glass event (commit SHA, tag, artifact `SHA256SUMS`, reason, and timestamp) in the release notes and the team's operations log so the second maintainer can audit it afterward.
+
+### Revoking a Maintainer or Reviewer
+
+Removing release access requires revoking in **both** systems:
+
+1. **GitHub:** Remove the user from the `signing` Environment required reviewers and from collaborator write access on allowlisted forks.
+2. **Apple Developer / App Store Connect:** If the user had Apple Developer Portal or App Store Connect access (especially Certificates, Identifiers & Profiles on team `A7W76D5VBG`), revoke that access immediately — Apple portal access sits outside GitHub's approval gates.
