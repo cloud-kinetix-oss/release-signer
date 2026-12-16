@@ -1,0 +1,22 @@
+version: 1
+teamId: A7W76D5VBG
+passPrefix: cloud-kinetix-oss/apple
+
+forks:
+  ck-ade:
+    repo: cloud-kinetix-oss/ck-ade
+    bundleId: com.cloudkinetix.ade
+    appName: Cloud Kinetix ADE
+    artifactPrefix: Cloud-Kinetix-ADE
+    arch: arm64
+    tagPattern: "ck-ade-v*"
+    tagPrefix: "ck-ade-v"
+    # Minimal hardened-runtime entitlements required by an Electron app with native addons.
+    # Owned solely by release-signer; any entitlements file sent by a fork is ignored.
+    entitlements:
+      - com.apple.security.cs.allow-jit
+      - com.apple.security.cs.allow-unsigned-executable-memory
+      - com.apple.security.cs.disable-library-validation
+    # Stated limitation: ck-ade has no Developer ID provisioning profile yet, so the
+    # in-app browser passkey backend stays disabled until a dedicated profile is issued.
+    passkeyProvisioningProfile: null
