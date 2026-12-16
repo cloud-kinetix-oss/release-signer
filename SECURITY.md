@@ -90,5 +90,5 @@ When CI mode's two-person approval cannot complete because one approver is unava
 
 Removing release access requires revoking in **both** systems:
 
-1. **GitHub:** Remove the user from the `signing` Environment required reviewers and from collaborator write access on allowlisted forks.
+1. **GitHub:** Remove the user from the `signing` Environment required reviewers and from collaborator write access on both `release-signer` and allowlisted forks.
 2. **Apple Developer / App Store Connect:** If the user had Apple Developer Portal or App Store Connect access (especially Certificates, Identifiers & Profiles on team `A7W76D5VBG`), revoke that access immediately — Apple portal access sits outside GitHub's approval gates.

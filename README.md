@@ -73,8 +73,8 @@ At runtime, `sign-ci` mints a short-lived installation token narrowed to the sin
 
 Create an Environment named `signing` in `release-signer`:
 
-- **Required reviewers:** add the authorized release reviewers (up to 6; outside collaborators with read access on `release-signer` are supported).
-  - **Note on dispatch vs. approval access:** GitHub requires write access on `release-signer` to trigger `workflow_dispatch`, and the two-person check requires the approver to be distinct from both the tag pusher and the workflow dispatcher. Under the current access model (one repository writer dispatches; outside collaborator with read access approves), the writer tags and dispatches while the second reviewer approves. If a second reviewer should also initiate releases from tags they pushed, a repository owner must explicitly decide whether to grant them write access on `release-signer` (protected by the `main`-only Environment policy and two-person PR ruleset).
+- **Required reviewers:** add the authorized release reviewers (up to 6). Release maintainers who are outside collaborators receive **write** access on `release-signer` and allowlisted forks while remaining outside collaborators (not org members).
+  - **Two-person release flow:** Because both release maintainers hold write access on `release-signer` and allowlisted forks, either one can push a release tag and dispatch `Sign macOS release` (`workflow_dispatch`), and the **other** must approve the `signing` Environment deployment. Signing secrets stay protected behind the `main`-only Environment branch policy, administrator bypass off, and the two-person PR ruleset on `main`; the signer refuses (`SELF_APPROVAL`) whenever an approver matches the fork tagger (`triggering_actor` / `actor`), the workflow dispatcher, or the triggering actor (`GITHUB_ACTOR` / `GITHUB_TRIGGERING_ACTOR`).
 - **Prevent self-review:** enabled.
 - **Allow administrators to bypass configured protection rules:** **OFF**.
 - **Deployment branches and tags:** **Selected branches** → `main` only.
@@ -95,7 +95,7 @@ Add the following **Environment secrets** to `signing`:
 
 1. A maintainer pushes a protected tag matching `tagPattern` (e.g. `ck-ade-v0.1.16`) on the public fork.
 2. The fork's `releaseWorkflow` builds the unsigned `arm64` `.app`, packs it with `ditto -c -k --keepParent`, uploads it as workflow artifact `artifactName` (`unsigned-mac-arm64-app`), prints its SHA-256 digest, and creates a **draft** GitHub Release for that tag.
-3. A writer manually dispatches `Sign macOS release` (`sign.yml`) on `main` with `fork`, `tag`, `run_id`, and `digest`.
+3. Either release maintainer manually dispatches `Sign macOS release` (`sign.yml`) on `main` with `fork`, `tag`, `run_id`, and `digest`.
 4. `verify_dispatch` (no secrets) checks the ref, workflow SHA, allowlist, tag pattern, fork visibility, fork run status, and `compare/{head_sha}...{default_branch}` ancestry, and writes verified facts (fork commit SHA, tag pusher, run actor, compare result, and digest) into the job summary for the approver.
 5. A **second** reviewer reviews that verified summary and approves the `signing` Environment deployment.
 6. `sign` re-verifies workflow ref/SHA/attempt (`GITHUB_RUN_ATTEMPT == 1`), verifies the fork is public, the run succeeded on `push` of the tag, the tag commit matches `head_sha` and sits on the fork's default branch, the approver is distinct from the dispatcher, run actor, and tag pusher, the downloaded archive matches `digest`, and no upstream T3 brand marks are present; then it signs, notarizes, staples, packages, uploads `.dmg`, `.zip`, `latest-mac.yml`, and `SHA256SUMS` to the fork's **draft** release, and revokes the fork installation token.
