@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { renderEntitlementsPlist, type ForkConfig } from "./allowlist.ts";
 import { loadForbiddenAssetHashes, verifyNoBrandMarks } from "./brand.ts";
+import { registerCleanup } from "./cleanup.ts";
 import type { SigningCredentials } from "./credentials.ts";
 import { withTemporaryKeychain, type TemporaryKeychainHandle } from "./keychain.ts";
 import {
@@ -74,12 +75,7 @@ export async function signAndPackageArchive(
   const cleanupWorkDir = (): void => {
     fs.rmSync(workDir, { recursive: true, force: true });
   };
-  const onSignal = (signal: NodeJS.Signals): void => {
-    cleanupWorkDir();
-    process.exit(signal === "SIGINT" ? 130 : 143);
-  };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  const unregisterWorkDirCleanup = registerCleanup(cleanupWorkDir);
 
   try {
     const extractDir = path.join(workDir, "extract");
@@ -87,6 +83,7 @@ export async function signAndPackageArchive(
       archivePath,
       extractDir,
       fork,
+      expectedVersion: version,
       verifyArch: deps.verifyArch ?? true,
     });
     log(`[verify] bundle ${path.basename(bundle.appPath)} has CFBundleIdentifier=${bundle.bundleId}`);
@@ -124,29 +121,30 @@ export async function signAndPackageArchive(
     const latestMacYmlPath = path.join(outputDir, "latest-mac.yml");
     const sha256SumsPath = path.join(outputDir, "SHA256SUMS");
 
-    return await withKeychain(
-      {
-        p12Buffer: creds.p12Buffer,
-        p12Password: creds.p12Password,
-        teamId,
-        workDir,
-        keychainPath,
-      },
-      async (kc: TemporaryKeychainHandle) => {
-        log(`[sign] signing ${path.basename(bundle.appPath)} with hardened runtime and allowlist entitlements`);
-        await doSignApp({
-          appPath: bundle.appPath,
-          entitlementsPath,
-          expectedEntitlements: fork.entitlements,
-          identity: kc.identityHash,
-          keychainPath: kc.keychainPath,
-        });
+    return await withNotaryKeyFile(
+      { workDir, keyId: creds.notaryKeyId, keyPem: creds.notaryKeyPem },
+      async (notaryKeyPath) => {
+        // Delete the temporary keychain as soon as DMG signing finishes, before waiting on DMG notarization.
+        const { appNotarization, spctlAssessment } = await withKeychain(
+          {
+            p12Buffer: creds.p12Buffer,
+            p12Password: creds.p12Password,
+            teamId,
+            workDir,
+            keychainPath,
+          },
+          async (kc: TemporaryKeychainHandle) => {
+            log(`[sign] signing ${path.basename(bundle.appPath)} with hardened runtime and allowlist entitlements`);
+            await doSignApp({
+              appPath: bundle.appPath,
+              entitlementsPath,
+              expectedEntitlements: fork.entitlements,
+              identity: kc.identityHash,
+              keychainPath: kc.keychainPath,
+            });
 
-        return await withNotaryKeyFile(
-          { workDir, keyId: creds.notaryKeyId, keyPem: creds.notaryKeyPem },
-          async (notaryKeyPath) => {
             log(`[notarize] submitting ${path.basename(bundle.appPath)} to Apple notary service`);
-            const appNotarization = await doNotarize({
+            const appNotary = await doNotarize({
               targetPath: bundle.appPath,
               isAppBundle: true,
               notaryKeyPath,
@@ -154,10 +152,10 @@ export async function signAndPackageArchive(
               notaryIssuerId: creds.notaryIssuerId,
               workDir,
             });
-            log(`[notarize] app accepted (${appNotarization.submissionId}) and stapled`);
+            log(`[notarize] app accepted (${appNotary.submissionId}) and stapled`);
 
-            const spctlAssessment = await doVerifyGatekeeper(bundle.appPath);
-            log(`[verify] ${spctlAssessment.replace(/\s+/gu, " ")}`);
+            const assessment = await doVerifyGatekeeper(bundle.appPath);
+            log(`[verify] ${assessment.replace(/\s+/gu, " ")}`);
 
             log(`[package] building ${path.basename(zipPath)}`);
             await buildDistributionZip({ appPath: bundle.appPath, zipPath });
@@ -177,49 +175,50 @@ export async function signAndPackageArchive(
               keychainPath: kc.keychainPath,
             });
 
-            log(`[notarize] submitting ${path.basename(dmgPath)} to Apple notary service`);
-            const dmgNotarization = await doNotarize({
-              targetPath: dmgPath,
-              isAppBundle: false,
-              notaryKeyPath,
-              notaryKeyId: creds.notaryKeyId,
-              notaryIssuerId: creds.notaryIssuerId,
-              workDir,
-            });
-            log(`[notarize] dmg accepted (${dmgNotarization.submissionId}) and stapled`);
-
-            const latestMac = await writeLatestMacYml({
-              version,
-              zipPath,
-              dmgPath,
-              outputPath: latestMacYmlPath,
-            });
-            const sha256Sums = await writeSha256Sums({
-              filePaths: [dmgPath, zipPath, latestMacYmlPath],
-              outputPath: sha256SumsPath,
-            });
-            log(`[done] wrote ${path.basename(dmgPath)}, ${path.basename(zipPath)}, latest-mac.yml, SHA256SUMS`);
-
-            return {
-              archiveSha256,
-              bundleId: bundle.bundleId,
-              zipPath,
-              dmgPath,
-              latestMacYmlPath,
-              sha256SumsPath,
-              latestMac,
-              sha256Sums,
-              appNotarization,
-              dmgNotarization,
-              spctlAssessment,
-            };
+            return { appNotarization: appNotary, spctlAssessment: assessment };
           },
         );
+
+        log(`[notarize] submitting ${path.basename(dmgPath)} to Apple notary service`);
+        const dmgNotarization = await doNotarize({
+          targetPath: dmgPath,
+          isAppBundle: false,
+          notaryKeyPath,
+          notaryKeyId: creds.notaryKeyId,
+          notaryIssuerId: creds.notaryIssuerId,
+          workDir,
+        });
+        log(`[notarize] dmg accepted (${dmgNotarization.submissionId}) and stapled`);
+
+        const latestMac = await writeLatestMacYml({
+          version,
+          zipPath,
+          dmgPath,
+          outputPath: latestMacYmlPath,
+        });
+        const sha256Sums = await writeSha256Sums({
+          filePaths: [dmgPath, zipPath, latestMacYmlPath],
+          outputPath: sha256SumsPath,
+        });
+        log(`[done] wrote ${path.basename(dmgPath)}, ${path.basename(zipPath)}, latest-mac.yml, SHA256SUMS`);
+
+        return {
+          archiveSha256,
+          bundleId: bundle.bundleId,
+          zipPath,
+          dmgPath,
+          latestMacYmlPath,
+          sha256SumsPath,
+          latestMac,
+          sha256Sums,
+          appNotarization,
+          dmgNotarization,
+          spctlAssessment,
+        };
       },
     );
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    unregisterWorkDirCleanup();
     cleanupWorkDir();
   }
 }

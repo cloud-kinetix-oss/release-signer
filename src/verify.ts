@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { ForkConfig } from "./allowlist.ts";
+import { buildCleanChildEnv } from "./env.ts";
 import { SignerRefusalError } from "./errors.ts";
 
 const execFile = promisify(execFileCb);
@@ -210,6 +211,7 @@ export async function inspectArchiveEntries(archivePath: string): Promise<string
   try {
     const result = await execFile("/usr/bin/unzip", ["-Z1", archivePath], {
       maxBuffer: 32 * 1024 * 1024,
+      env: buildCleanChildEnv(),
     });
     stdout = result.stdout;
   } catch (err) {
@@ -246,9 +248,11 @@ function isInsideRoot(root: string, target: string): boolean {
   return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
-export function verifySymlinksContained(bundleRoot: string): void {
-  const realRoot = fs.realpathSync(bundleRoot);
+export function verifySymlinksContained(rootDir: string): void {
+  const realRoot = fs.realpathSync(rootDir);
   const stack: string[] = [realRoot];
+  const symlinkRelPaths: string[] = [];
+  const allRelPaths: string[] = [];
 
   while (stack.length > 0) {
     const current = stack.pop();
@@ -256,13 +260,16 @@ export function verifySymlinksContained(bundleRoot: string): void {
     const entries = fs.readdirSync(current, { withFileTypes: true });
     for (const entry of entries) {
       const fullPath = path.join(current, entry.name);
+      const relPath = path.relative(realRoot, fullPath);
+      allRelPaths.push(relPath);
       if (entry.isSymbolicLink()) {
+        symlinkRelPaths.push(relPath);
         const linkTarget = fs.readlinkSync(fullPath);
         const lexicalTarget = path.resolve(current, linkTarget);
         if (!isInsideRoot(realRoot, lexicalTarget)) {
           throw new SignerRefusalError(
             "BUNDLE_SYMLINK_ESCAPE",
-            `symlink "${path.relative(realRoot, fullPath)}" escapes bundle root`,
+            `symlink "${relPath}" escapes root`,
           );
         }
         if (fs.existsSync(fullPath)) {
@@ -270,12 +277,33 @@ export function verifySymlinksContained(bundleRoot: string): void {
           if (!isInsideRoot(realRoot, resolvedTarget)) {
             throw new SignerRefusalError(
               "BUNDLE_SYMLINK_ESCAPE",
-              `symlink "${path.relative(realRoot, fullPath)}" resolves outside bundle root`,
+              `symlink "${relPath}" resolves outside root`,
             );
           }
         }
-      } else if (entry.isDirectory()) {
-        stack.push(fullPath);
+      } else {
+        const resolvedEntry = fs.realpathSync(fullPath);
+        if (!isInsideRoot(realRoot, resolvedEntry)) {
+          throw new SignerRefusalError(
+            "BUNDLE_SYMLINK_ESCAPE",
+            `extracted entry "${relPath}" resolves outside root`,
+          );
+        }
+        if (entry.isDirectory()) {
+          stack.push(fullPath);
+        }
+      }
+    }
+  }
+
+  for (const symRel of symlinkRelPaths) {
+    const prefix = `${symRel}${path.sep}`;
+    for (const entryRel of allRelPaths) {
+      if (entryRel.startsWith(prefix)) {
+        throw new SignerRefusalError(
+          "BUNDLE_SYMLINK_ESCAPE",
+          `symlink "${symRel}" is an ancestor of extracted entry "${entryRel}"`,
+        );
       }
     }
   }
@@ -285,15 +313,17 @@ export async function extractAndVerifyBundle(options: {
   readonly archivePath: string;
   readonly extractDir: string;
   readonly fork: ForkConfig;
+  readonly expectedVersion?: string | undefined;
   readonly verifyArch?: boolean | undefined;
 }): Promise<VerifiedBundle> {
-  const { archivePath, extractDir, fork, verifyArch = true } = options;
+  const { archivePath, extractDir, fork, expectedVersion, verifyArch = true } = options;
+  const cleanEnv = buildCleanChildEnv();
 
   await inspectArchiveEntries(archivePath);
 
   fs.mkdirSync(extractDir, { recursive: true, mode: 0o700 });
   try {
-    await execFile("/usr/bin/ditto", ["-x", "-k", archivePath, extractDir]);
+    await execFile("/usr/bin/ditto", ["-x", "-k", archivePath, extractDir], { env: cleanEnv });
   } catch (err) {
     throw new SignerRefusalError(
       "ARCHIVE_INVALID_BUNDLE",
@@ -301,6 +331,9 @@ export async function extractAndVerifyBundle(options: {
       { cause: err },
     );
   }
+
+  // Walk the entire extractDir (not only the .app) to defend against local-header vs central-directory mismatches.
+  verifySymlinksContained(extractDir);
 
   // Only the single top-level .app bundle is used; any extra fork files (e.g. decoy entitlements) are ignored.
   const topLevel = fs.readdirSync(extractDir, { withFileTypes: true });
@@ -324,7 +357,11 @@ export async function extractAndVerifyBundle(options: {
 
   let plistJson: Record<string, unknown>;
   try {
-    const { stdout } = await execFile("/usr/bin/plutil", ["-convert", "json", "-o", "-", infoPlistPath]);
+    const { stdout } = await execFile(
+      "/usr/bin/plutil",
+      ["-convert", "json", "-o", "-", infoPlistPath],
+      { env: cleanEnv },
+    );
     const parsed: unknown = JSON.parse(stdout);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("Info.plist root is not a dictionary");
@@ -341,6 +378,17 @@ export async function extractAndVerifyBundle(options: {
     throw new SignerRefusalError(
       "BUNDLE_ID_MISMATCH",
       `bundle CFBundleIdentifier "${bundleId || "<missing>"}" does not match allowlisted "${fork.bundleId}"`,
+    );
+  }
+
+  const bundleVersion =
+    typeof plistJson.CFBundleShortVersionString === "string"
+      ? plistJson.CFBundleShortVersionString.trim()
+      : "";
+  if (expectedVersion && bundleVersion && bundleVersion !== expectedVersion) {
+    throw new SignerRefusalError(
+      "BUNDLE_VERSION_MISMATCH",
+      `bundle CFBundleShortVersionString "${bundleVersion}" does not match tag version "${expectedVersion}"`,
     );
   }
 
@@ -364,7 +412,9 @@ export async function extractAndVerifyBundle(options: {
   if (verifyArch) {
     let archs: string[];
     try {
-      const { stdout } = await execFile("/usr/bin/lipo", ["-archs", executablePath]);
+      const { stdout } = await execFile("/usr/bin/lipo", ["-archs", executablePath], {
+        env: cleanEnv,
+      });
       archs = stdout.trim().split(/\s+/u).filter(Boolean);
     } catch (err) {
       throw new SignerRefusalError(
@@ -387,8 +437,6 @@ export async function extractAndVerifyBundle(options: {
       : fork.appName;
   const bundleDisplayName =
     typeof plistJson.CFBundleDisplayName === "string" ? plistJson.CFBundleDisplayName : "";
-  const bundleVersion =
-    typeof plistJson.CFBundleShortVersionString === "string" ? plistJson.CFBundleShortVersionString : "";
   const iconFile =
     typeof plistJson.CFBundleIconFile === "string" ? plistJson.CFBundleIconFile : "";
 

@@ -3,14 +3,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { sign as osxSign } from "@electron/osx-sign";
+import { buildCleanChildEnv, withPinnedSystemPath } from "./env.ts";
 import { SignerRefusalError } from "./errors.ts";
 
 const execFile = promisify(execFileCb);
 
 export async function readSignedEntitlements(appPath: string): Promise<Record<string, unknown>> {
+  const cleanEnv = buildCleanChildEnv();
   let xmlStdout: string;
   try {
-    const result = await execFile("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", appPath]);
+    const result = await execFile("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", appPath], {
+      env: cleanEnv,
+    });
     xmlStdout = result.stdout;
   } catch (err) {
     throw new SignerRefusalError("VERIFICATION_FAILED", `failed to inspect entitlements on ${appPath}`, {
@@ -25,6 +29,7 @@ export async function readSignedEntitlements(appPath: string): Promise<Record<st
   const jsonText = await new Promise<string>((resolve, reject) => {
     const child = spawn("/usr/bin/plutil", ["-convert", "json", "-o", "-", "-"], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: cleanEnv,
     });
     const out: Buffer[] = [];
     const err: Buffer[] = [];
@@ -81,25 +86,29 @@ export async function signAppBundle(options: {
   readonly keychainPath: string;
 }): Promise<void> {
   const { appPath, entitlementsPath, expectedEntitlements, identity, keychainPath } = options;
+  const cleanEnv = buildCleanChildEnv();
 
   try {
-    await osxSign({
-      app: appPath,
-      platform: "darwin",
-      type: "distribution",
-      identity,
-      keychain: keychainPath,
-      identityValidation: true,
-      // Never auto-discover provisioning profiles or mutate entitlements outside allowlist.yml.
-      preAutoEntitlements: false,
-      preEmbedProvisioningProfile: false,
-      strictVerify: true,
-      batchCodesignCalls: true,
-      optionsForFile: () => ({
-        entitlements: entitlementsPath,
-        hardenedRuntime: true,
+    // Pin PATH to /usr/bin:/bin because @electron/osx-sign invokes bare `codesign` and `security`.
+    await withPinnedSystemPath(() =>
+      osxSign({
+        app: appPath,
+        platform: "darwin",
+        type: "distribution",
+        identity,
+        keychain: keychainPath,
+        identityValidation: true,
+        // Never auto-discover provisioning profiles or mutate entitlements outside allowlist.yml.
+        preAutoEntitlements: false,
+        preEmbedProvisioningProfile: false,
+        strictVerify: true,
+        batchCodesignCalls: true,
+        optionsForFile: () => ({
+          entitlements: entitlementsPath,
+          hardenedRuntime: true,
+        }),
       }),
-    });
+    );
   } catch (err) {
     throw new SignerRefusalError("SIGNING_FAILED", `failed to sign ${path.basename(appPath)}`, {
       cause: err,
@@ -107,14 +116,18 @@ export async function signAppBundle(options: {
   }
 
   try {
-    await execFile("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath]);
+    await execFile("/usr/bin/codesign", ["--verify", "--deep", "--strict", "--verbose=2", appPath], {
+      env: cleanEnv,
+    });
   } catch (err) {
     throw new SignerRefusalError("VERIFICATION_FAILED", "codesign --verify --deep --strict failed", {
       cause: err,
     });
   }
 
-  const { stderr: dvStderr } = await execFile("/usr/bin/codesign", ["-dv", "--verbose=2", appPath]);
+  const { stderr: dvStderr } = await execFile("/usr/bin/codesign", ["-dv", "--verbose=2", appPath], {
+    env: cleanEnv,
+  });
   if (!/flags=0x[0-9a-f]+\(runtime\)/iu.test(dvStderr)) {
     throw new SignerRefusalError("VERIFICATION_FAILED", "signed app is missing hardened runtime flag");
   }
@@ -154,13 +167,16 @@ export async function notarizeAndStaple(options: {
   readonly workDir: string;
 }): Promise<NotarizationResult> {
   const { targetPath, isAppBundle, notaryKeyPath, notaryKeyId, notaryIssuerId, workDir } = options;
+  const cleanEnv = buildCleanChildEnv();
 
   let uploadPath = targetPath;
   let cleanupUpload = false;
   if (isAppBundle) {
     uploadPath = path.join(workDir, `notarize-${path.basename(targetPath)}.zip`);
     cleanupUpload = true;
-    await execFile("/usr/bin/ditto", ["-c", "-k", "--keepParent", targetPath, uploadPath]);
+    await execFile("/usr/bin/ditto", ["-c", "-k", "--keepParent", targetPath, uploadPath], {
+      env: cleanEnv,
+    });
   }
 
   let submissionId = "";
@@ -184,7 +200,7 @@ export async function notarizeAndStaple(options: {
           "--output-format",
           "json",
         ],
-        { maxBuffer: 16 * 1024 * 1024 },
+        { maxBuffer: 16 * 1024 * 1024, env: cleanEnv },
       );
       stdout = result.stdout;
     } catch (err) {
@@ -209,17 +225,21 @@ export async function notarizeAndStaple(options: {
       let logSummary = "";
       if (submissionId) {
         try {
-          const { stdout: logOut } = await execFile("/usr/bin/xcrun", [
-            "notarytool",
-            "log",
-            submissionId,
-            "--key",
-            notaryKeyPath,
-            "--key-id",
-            notaryKeyId,
-            "--issuer",
-            notaryIssuerId,
-          ]);
+          const { stdout: logOut } = await execFile(
+            "/usr/bin/xcrun",
+            [
+              "notarytool",
+              "log",
+              submissionId,
+              "--key",
+              notaryKeyPath,
+              "--key-id",
+              notaryKeyId,
+              "--issuer",
+              notaryIssuerId,
+            ],
+            { env: cleanEnv },
+          );
           logSummary = `\n${logOut.slice(0, 4000)}`;
         } catch {
           // Best effort diagnostic fetch.
@@ -237,8 +257,8 @@ export async function notarizeAndStaple(options: {
   }
 
   try {
-    await execFile("/usr/bin/xcrun", ["stapler", "staple", targetPath]);
-    await execFile("/usr/bin/xcrun", ["stapler", "validate", targetPath]);
+    await execFile("/usr/bin/xcrun", ["stapler", "staple", targetPath], { env: cleanEnv });
+    await execFile("/usr/bin/xcrun", ["stapler", "validate", targetPath], { env: cleanEnv });
   } catch (err) {
     throw new SignerRefusalError("STAPLE_FAILED", `stapler staple/validate failed for ${path.basename(targetPath)}`, {
       cause: err,
@@ -250,7 +270,9 @@ export async function notarizeAndStaple(options: {
 
 export async function verifyGatekeeperApp(appPath: string): Promise<string> {
   try {
-    const { stderr } = await execFile("/usr/sbin/spctl", ["-a", "-vvv", "-t", "exec", appPath]);
+    const { stderr } = await execFile("/usr/sbin/spctl", ["-a", "-vvv", "-t", "exec", appPath], {
+      env: buildCleanChildEnv(),
+    });
     if (!stderr.includes("Notarized Developer ID")) {
       throw new SignerRefusalError(
         "VERIFICATION_FAILED",

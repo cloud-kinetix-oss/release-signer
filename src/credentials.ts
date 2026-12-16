@@ -78,9 +78,17 @@ export async function loadCredentialsFromPass(passPrefix: string): Promise<Signi
 }
 
 export function loadCredentialsFromEnv(
-  env: Readonly<Record<string, string | undefined>> = process.env,
+  env: Record<string, string | undefined> = process.env,
 ): SigningCredentials {
-  const readEnv = (name: string): string => {
+  const secretKeys = [
+    "CSC_P12_B64",
+    "CSC_P12_PASSWORD",
+    "ASC_KEY_P8",
+    "ASC_KEY_ID",
+    "ASC_ISSUER_ID",
+  ] as const;
+
+  const readEnv = (name: (typeof secretKeys)[number]): string => {
     const value = env[name];
     if (!value || value.trim().length === 0) {
       throw new SignerRefusalError("SECRET_READ_FAILED", `missing required signing secret env ${name}`);
@@ -88,14 +96,21 @@ export function loadCredentialsFromEnv(
     return value;
   };
 
-  return parseSigningCredentials({
-    p12B64Raw: readEnv("CSC_P12_B64"),
-    p12PasswordRaw: readEnv("CSC_P12_PASSWORD"),
-    notaryKeyRaw: readEnv("ASC_KEY_P8"),
-    notaryKeyIdRaw: readEnv("ASC_KEY_ID"),
-    notaryIssuerIdRaw: readEnv("ASC_ISSUER_ID"),
-    sourceLabel: "environment",
-  });
+  try {
+    return parseSigningCredentials({
+      p12B64Raw: readEnv("CSC_P12_B64"),
+      p12PasswordRaw: readEnv("CSC_P12_PASSWORD"),
+      notaryKeyRaw: readEnv("ASC_KEY_P8"),
+      notaryKeyIdRaw: readEnv("ASC_KEY_ID"),
+      notaryIssuerIdRaw: readEnv("ASC_ISSUER_ID"),
+      sourceLabel: "environment",
+    });
+  } finally {
+    // Scrub signing secrets from process.env immediately so child processes never inherit them.
+    for (const key of secretKeys) {
+      delete env[key];
+    }
+  }
 }
 
 function parseSigningCredentials(raw: {

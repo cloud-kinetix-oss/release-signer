@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import { stringify as stringifyYaml } from "yaml";
+import { buildCleanChildEnv } from "./env.ts";
 import { SignerRefusalError } from "./errors.ts";
 import { sha256File, sha512FileBase64 } from "./verify.ts";
 
@@ -14,14 +15,18 @@ export async function buildDistributionZip(options: {
 }): Promise<void> {
   try {
     fs.rmSync(options.zipPath, { force: true });
-    await execFile("/usr/bin/ditto", [
-      "-c",
-      "-k",
-      "--sequesterRsrc",
-      "--keepParent",
-      options.appPath,
-      options.zipPath,
-    ]);
+    await execFile(
+      "/usr/bin/ditto",
+      [
+        "-c",
+        "-k",
+        "--sequesterRsrc",
+        "--keepParent",
+        options.appPath,
+        options.zipPath,
+      ],
+      { env: buildCleanChildEnv() },
+    );
   } catch (err) {
     throw new SignerRefusalError("PACKAGING_FAILED", `failed to build zip ${path.basename(options.zipPath)}`, {
       cause: err,
@@ -40,25 +45,30 @@ export async function buildDistributionDmg(options: {
   fs.rmSync(stageDir, { recursive: true, force: true });
   fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
 
+  const cleanEnv = buildCleanChildEnv();
   try {
     const stagedApp = path.join(stageDir, path.basename(appPath));
-    await execFile("/usr/bin/ditto", [appPath, stagedApp]);
+    await execFile("/usr/bin/ditto", [appPath, stagedApp], { env: cleanEnv });
     fs.symlinkSync("/Applications", path.join(stageDir, "Applications"));
 
     fs.rmSync(dmgPath, { force: true });
-    await execFile("/usr/bin/hdiutil", [
-      "create",
-      "-volname",
-      volumeName,
-      "-srcfolder",
-      stageDir,
-      "-ov",
-      "-format",
-      "UDZO",
-      "-imagekey",
-      "zlib-level=9",
-      dmgPath,
-    ]);
+    await execFile(
+      "/usr/bin/hdiutil",
+      [
+        "create",
+        "-volname",
+        volumeName,
+        "-srcfolder",
+        stageDir,
+        "-ov",
+        "-format",
+        "UDZO",
+        "-imagekey",
+        "zlib-level=9",
+        dmgPath,
+      ],
+      { env: cleanEnv },
+    );
   } catch (err) {
     throw new SignerRefusalError("PACKAGING_FAILED", `failed to build dmg ${path.basename(dmgPath)}`, {
       cause: err,
@@ -74,17 +84,22 @@ export async function signDmg(options: {
   readonly keychainPath: string;
 }): Promise<void> {
   const { dmgPath, identity, keychainPath } = options;
+  const cleanEnv = buildCleanChildEnv();
   try {
-    await execFile("/usr/bin/codesign", [
-      "--force",
-      "--sign",
-      identity,
-      "--keychain",
-      keychainPath,
-      "--timestamp",
-      dmgPath,
-    ]);
-    await execFile("/usr/bin/codesign", ["--verify", "--strict", dmgPath]);
+    await execFile(
+      "/usr/bin/codesign",
+      [
+        "--force",
+        "--sign",
+        identity,
+        "--keychain",
+        keychainPath,
+        "--timestamp",
+        dmgPath,
+      ],
+      { env: cleanEnv },
+    );
+    await execFile("/usr/bin/codesign", ["--verify", "--strict", dmgPath], { env: cleanEnv });
   } catch (err) {
     throw new SignerRefusalError("SIGNING_FAILED", `failed to sign dmg ${path.basename(dmgPath)}`, {
       cause: err,
