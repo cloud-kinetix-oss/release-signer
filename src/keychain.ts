@@ -1,16 +1,50 @@
-import { execFile as execFileCb, execFileSync } from "node:child_process";
+import { execFile as execFileCb, execFileSync, spawn } from "node:child_process";
 import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { registerCleanup } from "./cleanup.ts";
+import { buildCleanChildEnv } from "./env.ts";
 import { SignerRefusalError } from "./errors.ts";
 
 const execFile = promisify(execFileCb);
+
+// 60 minutes covers a slow Apple app notarization before DMG signing (45m CI job timeout + margin),
+// while avoiding multi-hour local exposure; the keychain is also deleted immediately after DMG signing.
+export const KEYCHAIN_LOCK_TIMEOUT_SECONDS = 3600;
 
 export interface TemporaryKeychainHandle {
   readonly keychainPath: string;
   readonly identityHash: string;
   readonly identityName: string;
+}
+
+export function quoteSecurityArg(value: string): string {
+  if (value.includes("\n") || value.includes("\r") || value.includes("\0")) {
+    throw new SignerRefusalError("KEYCHAIN_ERROR", "keychain argument contains disallowed control characters");
+  }
+  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+}
+
+// Execute a single `security` subcommand via stdin (`security -i`) so passwords never appear in argv.
+export async function runSecurityViaStdin(commandLine: string, errorMessage: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    const child = spawn("/usr/bin/security", ["-i"], {
+      stdio: ["pipe", "ignore", "ignore"],
+      env: buildCleanChildEnv(),
+    });
+    child.on("error", () => {
+      reject(new SignerRefusalError("KEYCHAIN_ERROR", errorMessage));
+    });
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(new SignerRefusalError("KEYCHAIN_ERROR", `${errorMessage} (exit ${code ?? "null"})`));
+        return;
+      }
+      resolve();
+    });
+    child.stdin.end(`${commandLine}\n`);
+  });
 }
 
 function parseKeychainList(output: string): string[] {
@@ -59,8 +93,11 @@ export async function withTemporaryKeychain<T>(
     options.keychainPath ??
     path.join(workDir, `release-signer-${crypto.randomBytes(6).toString("hex")}.keychain-db`);
   const kcPassword = crypto.randomBytes(32).toString("hex");
+  const cleanEnv = buildCleanChildEnv();
 
-  const { stdout: listStdout } = await execFile("/usr/bin/security", ["list-keychains", "-d", "user"]);
+  const { stdout: listStdout } = await execFile("/usr/bin/security", ["list-keychains", "-d", "user"], {
+    env: cleanEnv,
+  });
   const originalKeychains = parseKeychainList(listStdout);
   let searchListModified = false;
   let keychainCreated = false;
@@ -73,6 +110,7 @@ export async function withTemporaryKeychain<T>(
       try {
         execFileSync("/usr/bin/security", ["list-keychains", "-d", "user", "-s", ...originalKeychains], {
           stdio: "ignore",
+          env: cleanEnv,
         });
       } catch {
         // Best effort during cleanup.
@@ -80,7 +118,10 @@ export async function withTemporaryKeychain<T>(
     }
     if (keychainCreated) {
       try {
-        execFileSync("/usr/bin/security", ["delete-keychain", keychainPath], { stdio: "ignore" });
+        execFileSync("/usr/bin/security", ["delete-keychain", keychainPath], {
+          stdio: "ignore",
+          env: cleanEnv,
+        });
       } catch {
         // Best effort during cleanup.
       }
@@ -88,91 +129,68 @@ export async function withTemporaryKeychain<T>(
     fs.rmSync(keychainPath, { force: true });
   };
 
-  const onSignal = (signal: NodeJS.Signals): void => {
-    cleanupSync();
-    process.exit(signal === "SIGINT" ? 130 : 143);
-  };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
+  const unregisterCleanup = registerCleanup(cleanupSync);
 
   try {
-    try {
-      await execFile("/usr/bin/security", ["create-keychain", "-p", kcPassword, keychainPath]);
-      keychainCreated = true;
-      fs.chmodSync(keychainPath, 0o600);
-      await execFile("/usr/bin/security", ["set-keychain-settings", "-lut", "21600", keychainPath]);
-      await execFile("/usr/bin/security", ["unlock-keychain", "-p", kcPassword, keychainPath]);
-    } catch (err) {
-      throw new SignerRefusalError("KEYCHAIN_ERROR", "failed to initialize temporary keychain", {
-        cause: err,
-      });
-    }
+    await runSecurityViaStdin(
+      `create-keychain -p ${quoteSecurityArg(kcPassword)} ${quoteSecurityArg(keychainPath)}`,
+      "failed to create temporary keychain",
+    );
+    keychainCreated = true;
+    fs.chmodSync(keychainPath, 0o600);
+
+    await execFile(
+      "/usr/bin/security",
+      ["set-keychain-settings", "-lut", String(KEYCHAIN_LOCK_TIMEOUT_SECONDS), keychainPath],
+      { env: cleanEnv },
+    );
+
+    await runSecurityViaStdin(
+      `unlock-keychain -p ${quoteSecurityArg(kcPassword)} ${quoteSecurityArg(keychainPath)}`,
+      "failed to unlock temporary keychain",
+    );
 
     const p12Path = path.join(workDir, "identity.p12");
     try {
       fs.writeFileSync(p12Path, p12Buffer, { mode: 0o600 });
-      await execFile("/usr/bin/security", [
-        "import",
-        p12Path,
-        "-k",
-        keychainPath,
-        "-P",
-        p12Password,
-        "-T",
-        "/usr/bin/codesign",
-        "-T",
-        "/usr/bin/security",
-        "-A",
-      ]);
-    } catch {
-      // Never wrap the underlying error verbatim so the -P password argument cannot leak.
-      throw new SignerRefusalError(
-        "KEYCHAIN_ERROR",
+      // Import non-extractable (-x) and grant private-key access strictly to /usr/bin/codesign (no -A, no security).
+      await runSecurityViaStdin(
+        `import ${quoteSecurityArg(p12Path)} -k ${quoteSecurityArg(keychainPath)} -P ${quoteSecurityArg(p12Password)} -x -T /usr/bin/codesign`,
         "failed to import Developer ID .p12 into temporary keychain",
       );
     } finally {
       fs.rmSync(p12Path, { force: true });
     }
 
+    await runSecurityViaStdin(
+      `set-key-partition-list -S apple-tool:,apple:,codesign: -s -k ${quoteSecurityArg(kcPassword)} ${quoteSecurityArg(keychainPath)}`,
+      "failed to configure partition list for temporary keychain",
+    );
+
     try {
-      await execFile("/usr/bin/security", [
-        "set-key-partition-list",
-        "-S",
-        "apple-tool:,apple:,codesign:",
-        "-s",
-        "-k",
-        kcPassword,
-        keychainPath,
-      ]);
-      await execFile("/usr/bin/security", [
-        "list-keychains",
-        "-d",
-        "user",
-        "-s",
-        keychainPath,
-        ...originalKeychains,
-      ]);
+      await execFile(
+        "/usr/bin/security",
+        ["list-keychains", "-d", "user", "-s", keychainPath, ...originalKeychains],
+        { env: cleanEnv },
+      );
       searchListModified = true;
     } catch {
       throw new SignerRefusalError(
         "KEYCHAIN_ERROR",
-        "failed to configure partition list or search list for temporary keychain",
+        "failed to update search list for temporary keychain",
       );
     }
 
-    const { stdout: identitiesStdout } = await execFile("/usr/bin/security", [
-      "find-identity",
-      "-v",
-      "-p",
-      "codesigning",
-      keychainPath,
-    ]);
+    const { stdout: identitiesStdout } = await execFile(
+      "/usr/bin/security",
+      ["find-identity", "-v", "-p", "codesigning", keychainPath],
+      { env: cleanEnv },
+    );
     const { identityHash, identityName } = parseDeveloperIdIdentity(identitiesStdout, teamId);
 
     return await fn({ keychainPath, identityHash, identityName });
   } finally {
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
+    unregisterCleanup();
     cleanupSync();
   }
 }
