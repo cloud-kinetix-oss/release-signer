@@ -1,0 +1,781 @@
+import * as assert from "node:assert/strict";
+import { execFile as execFileCb } from "node:child_process";
+import * as crypto from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe, it } from "node:test";
+import { promisify } from "node:util";
+import { parse as parseYaml } from "yaml";
+import { SignerRefusalError, type RefusalCode } from "../src/errors.ts";
+import type { FetchLike } from "../src/github.ts";
+import { signCi, type SignCiDeps, type SignCiOptions } from "../src/sign-ci.ts";
+
+const execFile = promisify(execFileCb);
+const REPO_ROOT = path.resolve(import.meta.dirname, "..");
+const ALLOWLIST_PATH = path.join(REPO_ROOT, "allowlist.yml");
+const CLI_CI_PATH = path.join(REPO_ROOT, "bin", "sign-ci");
+
+const SIGNER_SHA = "1111111111111111111111111111111111111111";
+const FORK_COMMIT_SHA = "2222222222222222222222222222222222222222";
+const ANNOTATED_TAG_SHA = "3333333333333333333333333333333333333333";
+
+// Ephemeral RSA key generated at runtime so no key material ever exists in the repo.
+const TEST_APP_KEYPAIR = crypto.generateKeyPairSync("rsa", {
+  modulusLength: 2048,
+  publicKeyEncoding: { type: "spki", format: "pem" },
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+});
+
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    crc ^= buf[i]!;
+    for (let j = 0; j < 8; j += 1) {
+      crc = (crc >>> 1) ^ (0xedb88320 & -(crc & 1));
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+// Minimal uncompressed ZIP builder so tests wrap artifacts without platform-specific zip binaries.
+function makeStoredZip(entries: ReadonlyArray<{ readonly name: string; readonly data: Buffer }>): Buffer {
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.name, "utf8");
+    const checksum = crc32(entry.data);
+
+    const localHeader = Buffer.alloc(30);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0, 6);
+    localHeader.writeUInt16LE(0, 8);
+    localHeader.writeUInt16LE(0, 10);
+    localHeader.writeUInt16LE(0, 12);
+    localHeader.writeUInt32LE(checksum, 14);
+    localHeader.writeUInt32LE(entry.data.length, 18);
+    localHeader.writeUInt32LE(entry.data.length, 22);
+    localHeader.writeUInt16LE(nameBuf.length, 26);
+    localHeader.writeUInt16LE(0, 28);
+
+    localParts.push(localHeader, nameBuf, entry.data);
+
+    const centralHeader = Buffer.alloc(46);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(20, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0, 8);
+    centralHeader.writeUInt16LE(0, 10);
+    centralHeader.writeUInt16LE(0, 12);
+    centralHeader.writeUInt16LE(0, 14);
+    centralHeader.writeUInt32LE(checksum, 16);
+    centralHeader.writeUInt32LE(entry.data.length, 20);
+    centralHeader.writeUInt32LE(entry.data.length, 24);
+    centralHeader.writeUInt16LE(nameBuf.length, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(0, 38);
+    centralHeader.writeUInt32LE(offset, 42);
+
+    centralParts.push(centralHeader, nameBuf);
+    offset += localHeader.length + nameBuf.length + entry.data.length;
+  }
+
+  const centralSize = centralParts.reduce((sum, b) => sum + b.length, 0);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, ...centralParts, eocd]);
+}
+
+function sha256Hex(buf: Buffer): string {
+  return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+interface MockGitHubState {
+  approvals: Array<{
+    environments: Array<{ name: string }>;
+    state: string;
+    user: { login: string; type?: string };
+  }>;
+  repoPrivate: boolean;
+  repoVisibility: string;
+  runEvent: string;
+  runHeadBranch: string | null;
+  runHeadSha: string;
+  runPath: string;
+  runStatus: string;
+  runConclusion: string | null;
+  runActor: string;
+  runTriggeringActor: string;
+  tagCommitSha: string;
+  releaseDraft: boolean;
+  releasePresent: boolean;
+  artifactBytes: Buffer;
+}
+
+interface RecordedMockCalls {
+  jwtVerified: boolean;
+  tokenScopeBody: unknown;
+  storageAuthHeader: string | null;
+  uploadedAssetNames: string[];
+  patchCalls: number;
+  requests: Array<{ method: string; url: string }>;
+}
+
+function createMockGitHub(overrides: Partial<MockGitHubState> = {}): {
+  readonly fetchImpl: FetchLike;
+  readonly innerArchiveBytes: Buffer;
+  readonly innerArchiveSha256: string;
+  readonly recorded: RecordedMockCalls;
+} {
+  const innerArchiveBytes = makeStoredZip([
+    { name: "Cloud Kinetix ADE.app/Contents/Info.plist", data: Buffer.from("stub") },
+  ]);
+  const innerArchiveSha256 = sha256Hex(innerArchiveBytes);
+  const outerArtifactZip = makeStoredZip([
+    { name: "unsigned-app-mac-arm64.zip", data: innerArchiveBytes },
+  ]);
+
+  const state: MockGitHubState = {
+    approvals: [
+      {
+        environments: [{ name: "signing" }],
+        state: "approved",
+        user: { login: "reviewer-two", type: "User" },
+      },
+    ],
+    repoPrivate: false,
+    repoVisibility: "public",
+    runEvent: "push",
+    runHeadBranch: "ck-ade-v0.1.16",
+    runHeadSha: FORK_COMMIT_SHA,
+    runPath: ".github/workflows/release-mac.yml",
+    runStatus: "completed",
+    runConclusion: "success",
+    runActor: "tagger-one",
+    runTriggeringActor: "tagger-one",
+    tagCommitSha: FORK_COMMIT_SHA,
+    releaseDraft: true,
+    releasePresent: true,
+    artifactBytes: outerArtifactZip,
+    ...overrides,
+  };
+
+  const recorded: RecordedMockCalls = {
+    jwtVerified: false,
+    tokenScopeBody: undefined,
+    storageAuthHeader: null,
+    uploadedAssetNames: [],
+    patchCalls: 0,
+    requests: [],
+  };
+
+  const jsonResponse = (data: unknown, status = 200): Response =>
+    new Response(JSON.stringify(data), {
+      status,
+      headers: { "content-type": "application/json" },
+    });
+
+  const fetchImpl: FetchLike = async (input, init) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+    const headers = new Headers(init?.headers);
+    recorded.requests.push({ method, url });
+    if (method === "PATCH") recorded.patchCalls += 1;
+
+    // 1. Pre-signed storage host redirect target (must NOT receive Authorization).
+    if (url === "https://storage.example.invalid/signed-blob/artifact.zip") {
+      recorded.storageAuthHeader = headers.get("authorization");
+      return new Response(new Uint8Array(state.artifactBytes), { status: 200 });
+    }
+
+    // 2. Draft release asset uploads.
+    if (url.startsWith("https://uploads.github.com/repos/cloud-kinetix-oss/ck-ade/releases/777/assets")) {
+      assert.equal(method, "POST");
+      assert.equal(headers.get("authorization"), "Bearer fork-installation-token");
+      const parsed = new URL(url);
+      const name = parsed.searchParams.get("name");
+      assert.ok(name);
+      recorded.uploadedAssetNames.push(name);
+      return jsonResponse({ id: recorded.uploadedAssetNames.length, name }, 201);
+    }
+
+    const parsed = new URL(url);
+    const pathname = parsed.pathname;
+
+    // 3. Signer run approvals (authenticated with GITHUB_TOKEN).
+    if (pathname === "/repos/cloud-kinetix-oss/release-signer/actions/runs/9001/approvals") {
+      assert.equal(headers.get("authorization"), "Bearer signer-github-token");
+      return jsonResponse(state.approvals);
+    }
+
+    // 4. GitHub App installation lookup (authenticated with RS256 JWT).
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade/installation") {
+      const auth = headers.get("authorization") ?? "";
+      assert.ok(auth.startsWith("Bearer "));
+      const jwt = auth.slice("Bearer ".length);
+      const [h, p, sig] = jwt.split(".");
+      assert.ok(h && p && sig);
+      const verifier = crypto.createVerify("RSA-SHA256");
+      verifier.update(`${h}.${p}`);
+      verifier.end();
+      const valid = verifier.verify(
+        TEST_APP_KEYPAIR.publicKey,
+        Buffer.from(sig.replaceAll("-", "+").replaceAll("_", "/"), "base64"),
+      );
+      assert.equal(valid, true, "GitHub App JWT RS256 signature must verify");
+      recorded.jwtVerified = true;
+      return jsonResponse({ id: 4242 });
+    }
+
+    // 5. Scoped installation token minting.
+    if (pathname === "/app/installations/4242/access_tokens" && method === "POST") {
+      recorded.tokenScopeBody = JSON.parse(String(init?.body ?? "{}"));
+      return jsonResponse({ token: "fork-installation-token" }, 201);
+    }
+
+    // Remaining endpoints must use the scoped fork installation token.
+    assert.equal(headers.get("authorization"), "Bearer fork-installation-token", `Unexpected auth on ${pathname}`);
+
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade") {
+      return jsonResponse({
+        full_name: "cloud-kinetix-oss/ck-ade",
+        private: state.repoPrivate,
+        visibility: state.repoVisibility,
+      });
+    }
+
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade/actions/runs/555") {
+      return jsonResponse({
+        id: 555,
+        event: state.runEvent,
+        head_branch: state.runHeadBranch,
+        head_sha: state.runHeadSha,
+        path: state.runPath,
+        status: state.runStatus,
+        conclusion: state.runConclusion,
+        actor: { login: state.runActor, type: "User" },
+        triggering_actor: { login: state.runTriggeringActor, type: "User" },
+      });
+    }
+
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade/git/ref/tags/ck-ade-v0.1.16") {
+      return jsonResponse({
+        ref: "refs/tags/ck-ade-v0.1.16",
+        object: { type: "tag", sha: ANNOTATED_TAG_SHA },
+      });
+    }
+
+    if (pathname === `/repos/cloud-kinetix-oss/ck-ade/git/tags/${ANNOTATED_TAG_SHA}`) {
+      return jsonResponse({
+        sha: ANNOTATED_TAG_SHA,
+        object: { type: "commit", sha: state.tagCommitSha },
+      });
+    }
+
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade/releases") {
+      if (!state.releasePresent) return jsonResponse([]);
+      return jsonResponse([
+        {
+          id: 777,
+          tag_name: "ck-ade-v0.1.16",
+          draft: state.releaseDraft,
+          upload_url: "https://uploads.github.com/repos/cloud-kinetix-oss/ck-ade/releases/777/assets{?name,label}",
+          assets: [],
+        },
+      ]);
+    }
+
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade/actions/runs/555/artifacts") {
+      return jsonResponse({
+        artifacts: [
+          {
+            id: 888,
+            name: "unsigned-app-mac-arm64",
+            expired: false,
+            archive_download_url: "https://api.github.com/repos/cloud-kinetix-oss/ck-ade/actions/artifacts/888/zip",
+          },
+        ],
+      });
+    }
+
+    if (pathname === "/repos/cloud-kinetix-oss/ck-ade/actions/artifacts/888/zip") {
+      return new Response(null, {
+        status: 302,
+        headers: { location: "https://storage.example.invalid/signed-blob/artifact.zip" },
+      });
+    }
+
+    throw new Error(`Unexpected mocked GitHub request: ${method} ${url}`);
+  };
+
+  return { fetchImpl, innerArchiveBytes, innerArchiveSha256, recorded };
+}
+
+function makeBaseOptions(expectedSha256: string, overrides: Partial<SignCiOptions> = {}): SignCiOptions {
+  return {
+    forkName: "ck-ade",
+    tag: "ck-ade-v0.1.16",
+    forkRunId: 555,
+    expectedSha256,
+    signerRunId: 9001,
+    dispatcher: "tagger-one",
+    workflowContext: {
+      ref: "refs/heads/main",
+      eventName: "workflow_dispatch",
+      sha: SIGNER_SHA,
+      workflowSha: SIGNER_SHA,
+      workflowRef: "cloud-kinetix-oss/release-signer/.github/workflows/sign.yml@refs/heads/main",
+      signerRepo: "cloud-kinetix-oss/release-signer",
+      expectedMainSha: SIGNER_SHA,
+    },
+    signerGithubToken: "signer-github-token",
+    appId: "123456",
+    appPrivateKeyPem: TEST_APP_KEYPAIR.privateKey,
+    allowlistPath: ALLOWLIST_PATH,
+    ...overrides,
+  };
+}
+
+function makeStubPipelineDeps(overrides: Partial<SignCiDeps> = {}): SignCiDeps {
+  return {
+    log: () => {},
+    loadSigningCredentials: () => ({
+      p12Buffer: Buffer.from("mock-p12"),
+      p12Password: "mock-pass",
+      notaryKeyPem: "-----BEGIN PRIVATE KEY-----\nmock\n-----END PRIVATE KEY-----\n",
+      notaryKeyId: "MOCKKEY123",
+      notaryIssuerId: "00000000-0000-0000-0000-000000000000",
+    }),
+    runPipeline: async (opts) => {
+      fs.mkdirSync(opts.outputDir, { recursive: true });
+      const base = `${opts.fork.artifactPrefix}-${opts.version}-${opts.fork.arch}`;
+      const dmgPath = path.join(opts.outputDir, `${base}.dmg`);
+      const zipPath = path.join(opts.outputDir, `${base}.zip`);
+      const latestMacYmlPath = path.join(opts.outputDir, "latest-mac.yml");
+      const sha256SumsPath = path.join(opts.outputDir, "SHA256SUMS");
+      fs.writeFileSync(dmgPath, "signed-dmg");
+      fs.writeFileSync(zipPath, "signed-zip");
+      fs.writeFileSync(latestMacYmlPath, "version: 0.1.16\n");
+      fs.writeFileSync(sha256SumsPath, `${"a".repeat(64)}  ${base}.dmg\n`);
+      return {
+        archiveSha256: opts.expectedSha256,
+        bundleId: opts.fork.bundleId,
+        zipPath,
+        dmgPath,
+        latestMacYmlPath,
+        sha256SumsPath,
+        latestMac: {
+          version: opts.version,
+          files: [],
+          path: `${base}.zip`,
+          sha512: "mock-sha512",
+          releaseDate: "2026-12-16T00:00:00.000Z",
+        },
+        sha256Sums: { [`${base}.dmg`]: "a".repeat(64) },
+        appNotarization: { submissionId: "app-sub", status: "Accepted" },
+        dmgNotarization: { submissionId: "dmg-sub", status: "Accepted" },
+        spctlAssessment: "accepted source=Notarized Developer ID",
+      };
+    },
+    ...overrides,
+  };
+}
+
+async function expectRefusal(fn: () => Promise<unknown>, expectedCode: RefusalCode): Promise<SignerRefusalError> {
+  try {
+    await fn();
+    assert.fail(`Expected refusal ${expectedCode}, but operation succeeded`);
+  } catch (err) {
+    assert.ok(err instanceof SignerRefusalError, `Expected SignerRefusalError, got ${String(err)}`);
+    assert.equal(err.code, expectedCode, `Expected refusal ${expectedCode}, got ${err.code}: ${err.message}`);
+    assert.match(err.message, new RegExp(`REFUSED \\[${expectedCode}\\]`));
+    return err;
+  }
+}
+
+describe("sign-ci refusals (mocked GitHub API, every violation fails by name)", () => {
+  it("refuses wrong ref with WRONG_REF before any API call or secret read", async () => {
+    let apiCalled = false;
+    let pipelineCalled = false;
+    const opts = makeBaseOptions("a".repeat(64), {
+      workflowContext: {
+        ref: "refs/heads/feature-branch",
+        eventName: "workflow_dispatch",
+        sha: SIGNER_SHA,
+        workflowSha: SIGNER_SHA,
+        workflowRef: "cloud-kinetix-oss/release-signer/.github/workflows/sign.yml@refs/heads/feature-branch",
+        signerRepo: "cloud-kinetix-oss/release-signer",
+      },
+    });
+    await expectRefusal(
+      () =>
+        signCi(
+          opts,
+          makeStubPipelineDeps({
+            fetchImpl: async () => {
+              apiCalled = true;
+              throw new Error("must not call GitHub API on wrong ref");
+            },
+            runPipeline: async () => {
+              pipelineCalled = true;
+              throw new Error("must not run pipeline");
+            },
+          }),
+        ),
+      "WRONG_REF",
+    );
+    assert.equal(apiCalled, false);
+    assert.equal(pipelineCalled, false);
+  });
+
+  it("refuses workflow SHA mismatch with WORKFLOW_SHA_MISMATCH and wrong event with WRONG_EVENT", async () => {
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions("a".repeat(64), {
+            workflowContext: {
+              ref: "refs/heads/main",
+              eventName: "pull_request",
+              sha: SIGNER_SHA,
+              workflowSha: SIGNER_SHA,
+              workflowRef: "cloud-kinetix-oss/release-signer/.github/workflows/sign.yml@refs/heads/main",
+              signerRepo: "cloud-kinetix-oss/release-signer",
+            },
+          }),
+          makeStubPipelineDeps(),
+        ),
+      "WRONG_EVENT",
+    );
+
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions("a".repeat(64), {
+            workflowContext: {
+              ref: "refs/heads/main",
+              eventName: "workflow_dispatch",
+              sha: SIGNER_SHA,
+              workflowSha: "9".repeat(40),
+              workflowRef: "cloud-kinetix-oss/release-signer/.github/workflows/sign.yml@refs/heads/main",
+              signerRepo: "cloud-kinetix-oss/release-signer",
+            },
+          }),
+          makeStubPipelineDeps(),
+        ),
+      "WORKFLOW_SHA_MISMATCH",
+    );
+  });
+
+  it("refuses self-approval (approver == dispatcher OR approver == fork tag pusher) with SELF_APPROVAL", async () => {
+    // Case 1: Approver equals dispatcher (different letter case).
+    const mock1 = createMockGitHub({
+      approvals: [
+        {
+          environments: [{ name: "signing" }],
+          state: "approved",
+          user: { login: "Tagger-One", type: "User" },
+        },
+      ],
+    });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mock1.innerArchiveSha256, { dispatcher: "tagger-one" }),
+          makeStubPipelineDeps({ fetchImpl: mock1.fetchImpl }),
+        ),
+      "SELF_APPROVAL",
+    );
+
+    // Case 2: Dispatcher is someone else, but approver is the fork tag pusher.
+    const mock2 = createMockGitHub({
+      runTriggeringActor: "reviewer-two",
+      runActor: "reviewer-two",
+      approvals: [
+        {
+          environments: [{ name: "signing" }],
+          state: "approved",
+          user: { login: "reviewer-two", type: "User" },
+        },
+      ],
+    });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mock2.innerArchiveSha256, { dispatcher: "third-person" }),
+          makeStubPipelineDeps({ fetchImpl: mock2.fetchImpl }),
+        ),
+      "SELF_APPROVAL",
+    );
+
+    // Case 3: No approval at all (e.g. admin bypass).
+    const mock3 = createMockGitHub({ approvals: [] });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mock3.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mock3.fetchImpl }),
+        ),
+      "APPROVAL_MISSING",
+    );
+  });
+
+  it("refuses private fork with PRIVATE_FORK", async () => {
+    const mock = createMockGitHub({ repoPrivate: true, repoVisibility: "private" });
+    let pipelineCalled = false;
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mock.innerArchiveSha256),
+          makeStubPipelineDeps({
+            fetchImpl: mock.fetchImpl,
+            runPipeline: async () => {
+              pipelineCalled = true;
+              throw new Error("must not run pipeline");
+            },
+          }),
+        ),
+      "PRIVATE_FORK",
+    );
+    assert.equal(pipelineCalled, false);
+  });
+
+  it("refuses fork run not triggered by push of the tag with RUN_NOT_TAG_PUSH", async () => {
+    const mockDispatch = createMockGitHub({ runEvent: "workflow_dispatch" });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mockDispatch.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockDispatch.fetchImpl }),
+        ),
+      "RUN_NOT_TAG_PUSH",
+    );
+
+    const mockBranch = createMockGitHub({ runEvent: "push", runHeadBranch: "main" });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mockBranch.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockBranch.fetchImpl }),
+        ),
+      "RUN_NOT_TAG_PUSH",
+    );
+  });
+
+  it("refuses fork run from unexpected workflow path with RUN_WORKFLOW_MISMATCH", async () => {
+    const mock = createMockGitHub({ runPath: ".github/workflows/other.yml" });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mock.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mock.fetchImpl }),
+        ),
+      "RUN_WORKFLOW_MISMATCH",
+    );
+  });
+
+  it("refuses unsuccessful or incomplete fork run with RUN_NOT_SUCCESSFUL", async () => {
+    const mockFailed = createMockGitHub({ runStatus: "completed", runConclusion: "failure" });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mockFailed.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockFailed.fetchImpl }),
+        ),
+      "RUN_NOT_SUCCESSFUL",
+    );
+
+    const mockRunning = createMockGitHub({ runStatus: "in_progress", runConclusion: null });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mockRunning.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockRunning.fetchImpl }),
+        ),
+      "RUN_NOT_SUCCESSFUL",
+    );
+  });
+
+  it("refuses tag/run SHA mismatch with TAG_COMMIT_MISMATCH", async () => {
+    const mock = createMockGitHub({ tagCommitSha: "4".repeat(40) });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mock.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mock.fetchImpl }),
+        ),
+      "TAG_COMMIT_MISMATCH",
+    );
+  });
+
+  it("refuses non-draft or missing release with RELEASE_NOT_DRAFT / DRAFT_RELEASE_NOT_FOUND", async () => {
+    const mockPublished = createMockGitHub({ releaseDraft: false });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mockPublished.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockPublished.fetchImpl }),
+        ),
+      "RELEASE_NOT_DRAFT",
+    );
+
+    const mockMissing = createMockGitHub({ releasePresent: false });
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions(mockMissing.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockMissing.fetchImpl }),
+        ),
+      "DRAFT_RELEASE_NOT_FOUND",
+    );
+  });
+
+  it("refuses digest mismatch with ARCHIVE_DIGEST_MISMATCH before unpacking or signing", async () => {
+    const mock = createMockGitHub();
+    let pipelineCalled = false;
+    let credsCalled = false;
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions("f".repeat(64)),
+          makeStubPipelineDeps({
+            fetchImpl: mock.fetchImpl,
+            loadSigningCredentials: () => {
+              credsCalled = true;
+              throw new Error("must not load signing secrets on digest mismatch");
+            },
+            runPipeline: async () => {
+              pipelineCalled = true;
+              throw new Error("must not unpack/sign on digest mismatch");
+            },
+          }),
+        ),
+      "ARCHIVE_DIGEST_MISMATCH",
+    );
+    assert.equal(pipelineCalled, false);
+    assert.equal(credsCalled, false);
+  });
+
+  it("CLI verify-context exits with code 2 and prints REFUSED [WRONG_REF] on non-main branch", async () => {
+    try {
+      await execFile(
+        CLI_CI_PATH,
+        [
+          "verify-context",
+          "--fork",
+          "ck-ade",
+          "--tag",
+          "ck-ade-v0.1.16",
+          "--run-id",
+          "555",
+          "--digest",
+          "a".repeat(64),
+        ],
+        {
+          env: {
+            ...process.env,
+            GITHUB_EVENT_NAME: "workflow_dispatch",
+            GITHUB_REF: "refs/heads/side-branch",
+            GITHUB_SHA: SIGNER_SHA,
+            GITHUB_WORKFLOW_SHA: SIGNER_SHA,
+            GITHUB_WORKFLOW_REF: "cloud-kinetix-oss/release-signer/.github/workflows/sign.yml@refs/heads/side-branch",
+            GITHUB_REPOSITORY: "cloud-kinetix-oss/release-signer",
+          },
+        },
+      );
+      assert.fail("verify-context should have failed");
+    } catch (err: unknown) {
+      const e = err as { code?: number; stderr?: string };
+      assert.equal(e.code, 2);
+      assert.match(e.stderr ?? "", /REFUSED \[WRONG_REF\]/);
+    }
+  });
+});
+
+describe("sign-ci happy path and workflow policy checks", () => {
+  it("mints scoped token, strips auth on artifact redirect, signs via shared pipeline, and uploads to draft without publishing", async () => {
+    const mock = createMockGitHub();
+    const tmpSummary = path.join(os.tmpdir(), `rs-ci-summary-${Date.now()}.md`);
+    try {
+      const result = await signCi(
+        makeBaseOptions(mock.innerArchiveSha256, { stepSummaryPath: tmpSummary }),
+        makeStubPipelineDeps({ fetchImpl: mock.fetchImpl }),
+      );
+
+      assert.equal(mock.recorded.jwtVerified, true);
+      assert.deepEqual(mock.recorded.tokenScopeBody, {
+        repositories: ["ck-ade"],
+        permissions: { actions: "read", contents: "write" },
+      });
+      // Redirect to blob storage must NOT leak GitHub Authorization header.
+      assert.equal(mock.recorded.storageAuthHeader, null);
+      // Never publishes the draft release.
+      assert.equal(mock.recorded.patchCalls, 0);
+      assert.deepEqual(mock.recorded.uploadedAssetNames, [
+        "Cloud-Kinetix-ADE-0.1.16-arm64.dmg",
+        "Cloud-Kinetix-ADE-0.1.16-arm64.zip",
+        "latest-mac.yml",
+        "SHA256SUMS",
+      ]);
+      assert.equal(result.draftReleaseId, 777);
+      assert.deepEqual(result.approvers, ["reviewer-two"]);
+      assert.match(fs.readFileSync(tmpSummary, "utf8"), /still a draft/);
+    } finally {
+      fs.rmSync(tmpSummary, { force: true });
+    }
+  });
+
+  it("enforces workflow hardening invariants in .github/workflows/sign.yml and ci.yml", () => {
+    const signYamlText = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/sign.yml"), "utf8");
+    const ciYamlText = fs.readFileSync(path.join(REPO_ROOT, ".github/workflows/ci.yml"), "utf8");
+
+    const signDoc = parseYaml(signYamlText) as {
+      on: Record<string, unknown>;
+      permissions: Record<string, unknown>;
+      jobs: Record<string, { "runs-on": string; environment?: string; steps: Array<{ uses?: string; if?: string }> }>;
+    };
+    assert.deepEqual(Object.keys(signDoc.on), ["workflow_dispatch"]);
+    assert.deepEqual(signDoc.permissions, {});
+    assert.equal(signDoc.jobs.sign?.["runs-on"], "macos-15");
+    assert.equal(signDoc.jobs.sign?.environment, "signing");
+    assert.ok(
+      signDoc.jobs.sign?.steps.some((s) => s.if === "always()"),
+      "sign job must delete temporary keychain in an always() step",
+    );
+
+    const ciDoc = parseYaml(ciYamlText) as {
+      on: Record<string, unknown>;
+      permissions: Record<string, unknown>;
+      jobs: Record<string, { "runs-on": string; steps: Array<{ uses?: string }> }>;
+    };
+    assert.deepEqual(Object.keys(ciDoc.on).sort(), ["pull_request", "push"]);
+    assert.doesNotMatch(ciYamlText, /pull_request_target/);
+    assert.doesNotMatch(ciYamlText, /secrets\./);
+    assert.deepEqual(ciDoc.permissions, {});
+    assert.equal(ciDoc.jobs.check?.["runs-on"], "ubuntu-24.04");
+
+    // Every action in both workflows must be pinned by full 40-char commit SHA.
+    for (const doc of [signDoc, ciDoc]) {
+      for (const job of Object.values(doc.jobs)) {
+        for (const step of job.steps) {
+          if (step.uses) {
+            assert.match(step.uses, /@[0-9a-f]{40}$/, `Action must be pinned by full SHA: ${step.uses}`);
+          }
+        }
+      }
+    }
+  });
+});

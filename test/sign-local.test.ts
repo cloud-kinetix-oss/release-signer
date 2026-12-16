@@ -14,6 +14,8 @@ import { signLocal, type SignLocalDeps } from "../src/sign-local.ts";
 import { sha256File, sha512FileBase64 } from "../src/verify.ts";
 
 const execFile = promisify(execFileCb);
+const IS_DARWIN = process.platform === "darwin";
+const DARWIN_ONLY = IS_DARWIN ? {} : { skip: "requires macOS signing/packaging tools" };
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const ALLOWLIST_PATH = path.join(REPO_ROOT, "allowlist.yml");
 const CLI_PATH = path.join(REPO_ROOT, "bin", "sign-local");
@@ -335,10 +337,8 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
       const repoDir = path.join(tmp, "fork-repo");
       createLocalForkRepo({ repoDir, tag: "ck-ade-v0.1.16" });
 
-      const appStage = path.join(tmp, "stage");
-      const appPath = makeFakeAppBundle({ parentDir: appStage, bundleId: "com.cloudkinetix.ade" });
       const archivePath = path.join(tmp, "app.zip");
-      createDittoArchive(appPath, archivePath);
+      fs.writeFileSync(archivePath, "not-a-matching-digest");
 
       let credCalled = false;
       await expectRefusal(
@@ -368,7 +368,7 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
     }
   });
 
-  it("refuses bundle id mismatch with BUNDLE_ID_MISMATCH", async () => {
+  it("refuses bundle id mismatch with BUNDLE_ID_MISMATCH", DARWIN_ONLY, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-bundleid-"));
     try {
       const repoDir = path.join(tmp, "fork-repo");
@@ -408,7 +408,7 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
     }
   });
 
-  it("refuses escaping symlinks inside the .app bundle with BUNDLE_SYMLINK_ESCAPE", async () => {
+  it("refuses escaping symlinks inside the .app bundle with BUNDLE_SYMLINK_ESCAPE", DARWIN_ONLY, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-symlink-"));
     try {
       const repoDir = path.join(tmp, "fork-repo");
@@ -493,7 +493,7 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
   });
 });
 
-describe("entitlements isolation and no-fork-code-execution", () => {
+describe("entitlements isolation and no-fork-code-execution", DARWIN_ONLY, () => {
   it("ignores any entitlements file sent by the fork (both next to .app and inside .app)", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-ent-"));
     try {
