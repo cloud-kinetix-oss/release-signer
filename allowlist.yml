@@ -11,6 +11,8 @@ forks:
     arch: arm64
     tagPattern: "ck-ade-v*"
     tagPrefix: "ck-ade-v"
+    releaseWorkflow: .github/workflows/release-mac.yml
+    artifactName: unsigned-app-mac-arm64
     # Minimal hardened-runtime entitlements required by an Electron app with native addons.
     # Owned solely by release-signer; any entitlements file sent by a fork is ignored.
     entitlements:

@@ -11,6 +11,8 @@ export interface ForkConfig {
   readonly arch: "arm64";
   readonly tagPattern: string;
   readonly tagPrefix: string;
+  readonly releaseWorkflow: string;
+  readonly artifactName: string;
   readonly entitlements: readonly string[];
   readonly passkeyProvisioningProfile: null;
 }
@@ -102,6 +104,20 @@ export function parseAllowlist(yamlText: string): Allowlist {
 
     const tagPattern = requireString(entry, "tagPattern", ctx);
     const tagPrefix = requireString(entry, "tagPrefix", ctx);
+    const releaseWorkflow = requireString(entry, "releaseWorkflow", ctx);
+    if (!/^\.github\/workflows\/[A-Za-z0-9._-]+\.ya?ml$/u.test(releaseWorkflow)) {
+      throw new SignerRefusalError(
+        "ALLOWLIST_INVALID",
+        `${ctx}.releaseWorkflow must be under .github/workflows/: ${releaseWorkflow}`,
+      );
+    }
+    const artifactName = requireString(entry, "artifactName", ctx);
+    if (!/^[A-Za-z0-9._-]+$/u.test(artifactName)) {
+      throw new SignerRefusalError(
+        "ALLOWLIST_INVALID",
+        `${ctx}.artifactName contains unsafe characters: ${artifactName}`,
+      );
+    }
 
     const rawEntitlements = entry.entitlements;
     if (!Array.isArray(rawEntitlements) || rawEntitlements.length === 0) {
@@ -131,6 +147,8 @@ export function parseAllowlist(yamlText: string): Allowlist {
       arch: "arm64",
       tagPattern,
       tagPrefix,
+      releaseWorkflow,
+      artifactName,
       entitlements,
       passkeyProvisioningProfile: null,
     };

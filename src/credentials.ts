@@ -67,24 +67,63 @@ export async function loadCredentialsFromPass(passPrefix: string): Promise<Signi
   const notaryKeyIdRaw = await readPassEntry(`${passPrefix}/asc-notary-key-id`);
   const notaryIssuerIdRaw = await readPassEntry(`${passPrefix}/asc-issuer-id`);
 
-  const p12CleanB64 = p12B64Raw.replace(/\s+/gu, "");
+  return parseSigningCredentials({
+    p12B64Raw,
+    p12PasswordRaw,
+    notaryKeyRaw,
+    notaryKeyIdRaw,
+    notaryIssuerIdRaw,
+    sourceLabel: passPrefix,
+  });
+}
+
+export function loadCredentialsFromEnv(
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): SigningCredentials {
+  const readEnv = (name: string): string => {
+    const value = env[name];
+    if (!value || value.trim().length === 0) {
+      throw new SignerRefusalError("SECRET_READ_FAILED", `missing required signing secret env ${name}`);
+    }
+    return value;
+  };
+
+  return parseSigningCredentials({
+    p12B64Raw: readEnv("CSC_P12_B64"),
+    p12PasswordRaw: readEnv("CSC_P12_PASSWORD"),
+    notaryKeyRaw: readEnv("ASC_KEY_P8"),
+    notaryKeyIdRaw: readEnv("ASC_KEY_ID"),
+    notaryIssuerIdRaw: readEnv("ASC_ISSUER_ID"),
+    sourceLabel: "environment",
+  });
+}
+
+function parseSigningCredentials(raw: {
+  readonly p12B64Raw: string;
+  readonly p12PasswordRaw: string;
+  readonly notaryKeyRaw: string;
+  readonly notaryKeyIdRaw: string;
+  readonly notaryIssuerIdRaw: string;
+  readonly sourceLabel: string;
+}): SigningCredentials {
+  const p12CleanB64 = raw.p12B64Raw.replace(/\s+/gu, "");
   const p12Buffer = Buffer.from(p12CleanB64, "base64");
   if (p12Buffer.length === 0) {
     throw new SignerRefusalError(
       "SECRET_READ_FAILED",
-      `${passPrefix}/developer-id-application.p12.b64 decoded to empty buffer`,
+      `${raw.sourceLabel}: developer ID .p12 base64 decoded to empty buffer`,
     );
   }
 
-  const p12Password = firstLineTrimmed(p12PasswordRaw, "developer-id-application.p12-password");
-  const notaryKeyId = firstLineTrimmed(notaryKeyIdRaw, "asc-notary-key-id");
-  const notaryIssuerId = firstLineTrimmed(notaryIssuerIdRaw, "asc-issuer-id");
-  const notaryKeyPem = notaryKeyRaw.endsWith("\n") ? notaryKeyRaw : `${notaryKeyRaw}\n`;
+  const p12Password = firstLineTrimmed(raw.p12PasswordRaw, "p12 password");
+  const notaryKeyId = firstLineTrimmed(raw.notaryKeyIdRaw, "notary key id");
+  const notaryIssuerId = firstLineTrimmed(raw.notaryIssuerIdRaw, "notary issuer id");
+  const notaryKeyPem = raw.notaryKeyRaw.endsWith("\n") ? raw.notaryKeyRaw : `${raw.notaryKeyRaw}\n`;
 
   if (!notaryKeyPem.includes("BEGIN PRIVATE KEY")) {
     throw new SignerRefusalError(
       "SECRET_READ_FAILED",
-      `${passPrefix}/asc-notary-key.p8 does not appear to be a PKCS#8 private key`,
+      `${raw.sourceLabel}: notary key does not appear to be a PKCS#8 private key`,
     );
   }
 

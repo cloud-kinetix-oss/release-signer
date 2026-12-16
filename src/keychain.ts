@@ -50,11 +50,14 @@ export async function withTemporaryKeychain<T>(
     readonly p12Password: string;
     readonly teamId: string;
     readonly workDir: string;
+    readonly keychainPath?: string | undefined;
   },
   fn: (handle: TemporaryKeychainHandle) => Promise<T>,
 ): Promise<T> {
   const { p12Buffer, p12Password, teamId, workDir } = options;
-  const keychainPath = path.join(workDir, `release-signer-${crypto.randomBytes(6).toString("hex")}.keychain-db`);
+  const keychainPath =
+    options.keychainPath ??
+    path.join(workDir, `release-signer-${crypto.randomBytes(6).toString("hex")}.keychain-db`);
   const kcPassword = crypto.randomBytes(32).toString("hex");
 
   const { stdout: listStdout } = await execFile("/usr/bin/security", ["list-keychains", "-d", "user"]);

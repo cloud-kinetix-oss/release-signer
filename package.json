@@ -4,14 +4,17 @@
   "private": true,
   "type": "module",
   "description": "Central macOS signing, notarization, and packaging tool for Cloud Kinetix OSS releases",
+  "packageManager": "pnpm@12.26.0",
   "engines": {
     "node": ">=22.18.0"
   },
   "bin": {
-    "sign-local": "./bin/sign-local"
+    "sign-local": "./bin/sign-local",
+    "sign-ci": "./bin/sign-ci"
   },
   "scripts": {
     "sign-local": "node src/cli.ts",
+    "sign-ci": "node src/cli-ci.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
