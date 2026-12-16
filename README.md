@@ -19,15 +19,17 @@ Both modes share the exact same verification, signing, notarization, and packagi
    - Signing and packaging use only dependencies pinned to exact versions in `pnpm-lock.yaml` (`ignore-scripts=true` in `.npmrc`) plus macOS system tools (`ditto`, `plutil`, `lipo`, `codesign`, `xcrun`, `hdiutil`, `security`, `spctl`).
    - Entitlements come exclusively from `allowlist.yml`. Any entitlements file shipped inside or alongside the fork archive is ignored, and embedded entitlements are read back post-sign and verified to match `allowlist.yml` exactly.
 
-2. **Two people in CI mode.**
+2. **Two people and default-branch ancestry in CI mode.**
    - The `signing` Environment restricts deployments to `main` with administrator bypass disabled and requires a human reviewer.
-   - Before reading any secret, `sign.yml` verifies `github.ref == refs/heads/main`, `github.event_name == workflow_dispatch`, `github.workflow_sha == github.sha`, `github.workflow_ref`, and `origin/main == github.sha`.
-   - Because GitHub's built-in "prevent self-review" only checks who started the run, `sign-ci` queries `GET /repos/{owner}/{repo}/actions/runs/{run_id}/approvals` and refuses (`SELF_APPROVAL`) if any approver matches the workflow dispatcher or the fork tag pusher (`triggering_actor` / `actor`), and refuses (`APPROVAL_MISSING`) if no human approval exists.
-   - CI mode refuses private forks (`PRIVATE_FORK`) because GitHub Free tag protection rulesets require public repositories.
+   - Before reading any secret, `sign.yml` verifies `github.ref == refs/heads/main`, `github.event_name == workflow_dispatch`, `github.run_attempt == 1` (re-runs are refused with `RERUN_NOT_ALLOWED` because GitHub's approvals API has no attempt identifier), `github.workflow_sha == github.sha`, `github.workflow_ref`, and `origin/main == github.sha`.
+   - Both `verify_dispatch` (before approval, writing verified commit SHA, tag pusher, run actor, compare result, and digest to the job summary) and `sign` require `GET /repos/{fork}/compare/{head_sha}...{default_branch}` to return `ahead` or `identical`, refusing off-branch commits with `COMMIT_NOT_ON_DEFAULT_BRANCH`.
+   - Because GitHub's built-in "prevent self-review" only checks who started the run, `sign-ci` queries `GET /repos/{owner}/{repo}/actions/runs/{run_id}/approvals` and refuses (`SELF_APPROVAL`) if any approver matches the workflow dispatcher, `GITHUB_ACTOR`, or the fork tag pusher (`triggering_actor` / `actor`), and refuses (`APPROVAL_MISSING`) if no human approval exists.
+   - CI mode refuses private forks (`PRIVATE_FORK`) because GitHub Free tag protection rulesets require public repositories, and does not use dependency caches in `sign.yml`.
 
-3. **Ephemeral credentials and temporary keychain.**
+3. **Ephemeral credentials, non-extractable temporary keychain, and scrubbed child envs.**
    - Every pre-signing check runs before any signing credential is loaded.
-   - Both modes import the `.p12` into a freshly created temporary keychain (`0600`) and never write to the login keychain. Local mode deletes it on exit/signal; CI mode deletes it both in-process and in a workflow `if: always()` step.
+   - Both modes import the `.p12` via `security -i` (stdin, never in `argv`) as non-extractable (`-x`) with private-key access limited strictly to `/usr/bin/codesign` (no `-A`, no `/usr/bin/security`), unlocked for 60 minutes (`-lut 3600`, covering slow app notarization before DMG signing), and deleted immediately after DMG signing — as well as via a single LIFO signal cleanup handler (`SIGINT`/`SIGTERM`) and CI's `if: always()` step.
+   - Secret environment variables are deleted from `process.env` immediately after reading, child processes receive a minimal `/usr/bin:/bin` environment, and CI's fork installation token is revoked via `DELETE /installation/token` when the run ends.
 
 4. **No upstream T3 brand marks.**
    - Before any credential is accessed, both local and CI modes check every icon in `Contents/Resources` (including `.icns` containers and embedded `.icns` image chunks) against [`brand/forbidden-assets.sha256`](./brand/forbidden-assets.sha256) (plus any additive `extraForbiddenAssetHashes` configured per fork in `allowlist.yml`) and check bundle metadata (`bundle directory`, `CFBundleName`, `CFBundleDisplayName`, `CFBundleExecutable`, `CFBundleIdentifier`) for `"T3"`. Any match is refused with `REFUSED [BRAND_MARKS_PRESENT]`.
@@ -50,7 +52,7 @@ Because GitHub Free only enforces deployment environments and required reviewers
 Configure a repository ruleset on `main` in `release-signer`:
 
 - Require pull requests with **two-person review** (at least 1 approval from a reviewer other than the author, stale approvals dismissed).
-- Require the `CI` status check (`Typecheck, test, and secret scan`) to pass.
+- Require the `CI` status check (`Typecheck, tests, and gitleaks`) to pass.
 - Disable force pushes, branch deletion, and bypass lists (no App bypass).
 
 ### 2. Create the GitHub App ("Cloud Kinetix Release Signer")
@@ -65,13 +67,14 @@ Create a dedicated org GitHub App used solely by `release-signer` (no dispatch c
 - **Organization / Account permissions:** none.
 - **Webhooks:** disabled.
 
-At runtime, `sign-ci` mints a short-lived installation token narrowed to the single target fork repository and only `{ actions: "read", contents: "write" }`. Reading `release-signer`'s own run approvals uses the job's built-in `GITHUB_TOKEN` (`permissions: { actions: read, contents: read }`).
+At runtime, `sign-ci` mints a short-lived installation token narrowed to the single target fork repository and only `{ actions: "read", contents: "write" }`, and revokes it with `DELETE /installation/token` in `finally`. Reading `release-signer`'s own run approvals uses the job's built-in `GITHUB_TOKEN` (`permissions: { actions: read, contents: read }`).
 
 ### 3. Configure the `signing` Environment
 
 Create an Environment named `signing` in `release-signer`:
 
 - **Required reviewers:** add the authorized release reviewers (up to 6; outside collaborators with read access on `release-signer` are supported).
+  - **Note on dispatch vs. approval access:** GitHub requires write access on `release-signer` to trigger `workflow_dispatch`, and the two-person check requires the approver to be distinct from both the tag pusher and the workflow dispatcher. Under the current access model (one repository writer dispatches; outside collaborator with read access approves), the writer tags and dispatches while the second reviewer approves. If a second reviewer should also initiate releases from tags they pushed, a repository owner must explicitly decide whether to grant them write access on `release-signer` (protected by the `main`-only Environment policy and two-person PR ruleset).
 - **Prevent self-review:** enabled.
 - **Allow administrators to bypass configured protection rules:** **OFF**.
 - **Deployment branches and tags:** **Selected branches** → `main` only.
@@ -91,11 +94,11 @@ Add the following **Environment secrets** to `signing`:
 ### 4. Dispatching a CI Release
 
 1. A maintainer pushes a protected tag matching `tagPattern` (e.g. `ck-ade-v0.1.16`) on the public fork.
-2. The fork's `releaseWorkflow` builds the unsigned `arm64` `.app`, packs it with `ditto -c -k --keepParent`, uploads it as workflow artifact `artifactName` (`unsigned-app-mac-arm64`), prints its SHA-256 digest, and creates a **draft** GitHub Release for that tag.
-3. The tagger manually dispatches `Sign and Notarize macOS Release` (`sign.yml`) on `main` with `fork`, `tag`, `run_id`, and `digest`.
-4. `verify_dispatch` checks the ref, workflow SHA, allowlist, tag pattern, and digest shape and writes a summary for review.
-5. A **second** maintainer reviews the summary and approves the `signing` Environment deployment.
-6. `sign` verifies the fork is public, the run succeeded on `push` of the tag, the tag commit matches `head_sha`, the approver is neither the dispatcher nor the tag pusher, and the downloaded archive matches `digest`; then it signs, notarizes, staples, packages, and uploads the `.dmg`, `.zip`, `latest-mac.yml`, and `SHA256SUMS` to the fork's **draft** release.
+2. The fork's `releaseWorkflow` builds the unsigned `arm64` `.app`, packs it with `ditto -c -k --keepParent`, uploads it as workflow artifact `artifactName` (`unsigned-mac-arm64-app`), prints its SHA-256 digest, and creates a **draft** GitHub Release for that tag.
+3. A writer manually dispatches `Sign macOS release` (`sign.yml`) on `main` with `fork`, `tag`, `run_id`, and `digest`.
+4. `verify_dispatch` (no secrets) checks the ref, workflow SHA, allowlist, tag pattern, fork visibility, fork run status, and `compare/{head_sha}...{default_branch}` ancestry, and writes verified facts (fork commit SHA, tag pusher, run actor, compare result, and digest) into the job summary for the approver.
+5. A **second** reviewer reviews that verified summary and approves the `signing` Environment deployment.
+6. `sign` re-verifies workflow ref/SHA/attempt (`GITHUB_RUN_ATTEMPT == 1`), verifies the fork is public, the run succeeded on `push` of the tag, the tag commit matches `head_sha` and sits on the fork's default branch, the approver is distinct from the dispatcher, run actor, and tag pusher, the downloaded archive matches `digest`, and no upstream T3 brand marks are present; then it signs, notarizes, staples, packages, uploads `.dmg`, `.zip`, `latest-mac.yml`, and `SHA256SUMS` to the fork's **draft** release, and revokes the fork installation token.
 7. A maintainer re-verifies the draft release's assets against the signed `SHA256SUMS` summary and clicks Publish on the fork.
 
 ## Local Mode Usage (`sign-local`)

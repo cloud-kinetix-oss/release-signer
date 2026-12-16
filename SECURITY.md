@@ -13,10 +13,10 @@ Please report suspected vulnerabilities in `release-signer` or compromised relea
 Before any signing credential is accessed, `release-signer` verifies:
 
 1. **Allowlist membership:** The requested fork exists in `allowlist.yml` and passes strict schema validation.
-2. **Tag & commit binding:** The release tag matches the fork's allowlisted pattern, carries a valid semver suffix, and resolves via read-only `git ls-remote` (with hooks and fsmonitor disabled) to a real commit (and expected SHA when specified).
+2. **Tag & commit binding:** The release tag matches the fork's allowlisted pattern, carries a valid semver suffix, and resolves via read-only `git ls-remote` (with hooks and fsmonitor disabled) to a real commit (and expected SHA when `--commit` is specified). Local mode also verifies `CFBundleShortVersionString` (when present) matches the tag's semver version, while trusting the local operator that the archive came from that tag's source tree; CI mode fetches the archive directly from the fork's verified tag-push workflow run and checks default-branch ancestry.
 3. **Archive integrity:** The unsigned `.app` archive matches the expected SHA-256 digest before extraction.
-4. **Archive safety:** Zip entries are checked for absolute paths and `..` traversal before `ditto` extraction; extracted `.app` bundles are walked with `lstat` to block any symlink resolving outside the `.app` root.
-5. **Bundle identity & architecture:** `Contents/Info.plist` is parsed via `plutil` and `CFBundleIdentifier` must equal the allowlisted `bundleId`; the main executable must exist and include `arm64`.
+4. **Archive safety:** Zip entries are checked for absolute paths and `..` traversal before `ditto` extraction; the entire extraction directory and `.app` bundle are then walked with `lstat`/`realpath` to block any entry or symlink escaping the root or acting as a symlinked parent directory.
+5. **Bundle identity, version & architecture:** `Contents/Info.plist` is parsed via `plutil` and `CFBundleIdentifier` must equal the allowlisted `bundleId`, `CFBundleShortVersionString` (when present) must match the tag's semver version, and the main executable must exist and include `arm64`.
 6. **Trademark / brand gate (`BRAND_MARKS_PRESENT`):** Every icon file in `Contents/Resources` (`.icns`, `.png`, `.ico`, `.svg`, plus embedded `.icns` chunks) is checked against `brand/forbidden-assets.sha256` (unioned with additive-only per-fork `extraForbiddenAssetHashes`), and bundle names, display name, executable, and bundle ID are checked for `"T3"` before any signing secret is read.
 7. **Zero fork code execution:** No fork checkout, build script, `package.json`, or `electron-builder` config is ever read or executed.
 8. **Signer-owned entitlements:** Entitlements are rendered solely from `allowlist.yml`. After signing with hardened runtime, embedded entitlements are read back via `codesign -d --entitlements - --xml` and verified to match `allowlist.yml` exactly.
@@ -25,10 +25,12 @@ Before any signing credential is accessed, `release-signer` verifies:
 
 When operating in public CI mode:
 
-- Deployments to the `signing` Environment are restricted to `main` (protected by a two-person PR ruleset) with administrator bypass disabled.
-- The workflow checks its own `github.ref` and workflow SHA before accessing secrets.
-- The signer verifies the approval actor against the fork tag pusher and workflow dispatcher and refuses self-approval.
-- Private forks are refused because tag protection rulesets require public repositories on GitHub Free.
+- Deployments to the `signing` Environment are restricted to `main` (protected by a two-person PR ruleset) with administrator bypass disabled, and `sign.yml` disables dependency caching.
+- The workflow checks its own `github.ref`, workflow SHA, and `github.run_attempt == 1` (`RERUN_NOT_ALLOWED`) before accessing secrets.
+- Both `verify_dispatch` (before approval) and `sign` verify `GET /repos/{fork}/compare/{head_sha}...{default_branch}` returns `ahead` or `identical` (`COMMIT_NOT_ON_DEFAULT_BRANCH`).
+- The signer verifies the approval actor against the workflow dispatcher, `GITHUB_ACTOR`, and fork tag pusher (`triggering_actor` / `actor`) and refuses self-approval (`SELF_APPROVAL`).
+- Private forks are refused (`PRIVATE_FORK`) because tag protection rulesets require public repositories on GitHub Free.
+- The temporary keychain imports keys via stdin (`security -i`) as non-extractable (`-x`) limited to `/usr/bin/codesign`, signing secrets are scrubbed from `process.env`, and the fork installation token is revoked via `DELETE /installation/token` on exit.
 - Draft GitHub Releases remain drafts until a human re-verifies the draft's uploaded assets against the signed `SHA256SUMS` and publishes manually.
 
 ## Verifying a Signed Release
