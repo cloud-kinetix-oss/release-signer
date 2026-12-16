@@ -31,12 +31,16 @@ function makeFakeAppBundle(options: {
   readonly parentDir: string;
   readonly appDirName?: string;
   readonly bundleId: string;
+  readonly bundleName?: string;
+  readonly bundleDisplayName?: string;
   readonly executableName?: string;
   readonly version?: string;
   readonly decoyEntitlementsInsideApp?: boolean;
   readonly escapingSymlink?: boolean;
+  readonly extraResources?: Readonly<Record<string, Buffer>>;
 }): string {
   const appDirName = options.appDirName ?? "Cloud Kinetix ADE.app";
+  const bundleName = options.bundleName ?? "Cloud Kinetix ADE";
   const executableName = options.executableName ?? "Cloud Kinetix ADE";
   const version = options.version ?? "0.1.16";
   const appPath = path.join(options.parentDir, appDirName);
@@ -53,7 +57,10 @@ function makeFakeAppBundle(options: {
     "  <key>CFBundleIdentifier</key>",
     `  <string>${options.bundleId}</string>`,
     "  <key>CFBundleName</key>",
-    "  <string>Cloud Kinetix ADE</string>",
+    `  <string>${bundleName}</string>`,
+    ...(options.bundleDisplayName
+      ? ["  <key>CFBundleDisplayName</key>", `  <string>${options.bundleDisplayName}</string>`]
+      : []),
     "  <key>CFBundleExecutable</key>",
     `  <string>${executableName}</string>`,
     "  <key>CFBundleShortVersionString</key>",
@@ -66,6 +73,12 @@ function makeFakeAppBundle(options: {
   ].join("\n");
   fs.writeFileSync(path.join(appPath, "Contents", "Info.plist"), infoPlist, "utf8");
   compileTinyArm64Binary(path.join(macosDir, executableName));
+
+  for (const [relPath, content] of Object.entries(options.extraResources ?? {})) {
+    const dest = path.join(resourcesDir, relPath);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    fs.writeFileSync(dest, content);
+  }
 
   // Add a valid internal relative symlink to verify internal symlinks stay allowed.
   const subDir = path.join(resourcesDir, "nested");
@@ -440,6 +453,50 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
           ),
         "BUNDLE_SYMLINK_ESCAPE",
       );
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses T3-named bundle inside archive with BRAND_MARKS_PRESENT before reading credentials", DARWIN_ONLY, async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-brand-"));
+    try {
+      const repoDir = path.join(tmp, "fork-repo");
+      createLocalForkRepo({ repoDir, tag: "ck-ade-v0.1.16" });
+
+      const appStage = path.join(tmp, "stage");
+      const appPath = makeFakeAppBundle({
+        parentDir: appStage,
+        bundleId: "com.cloudkinetix.ade",
+        bundleDisplayName: "T3 Code",
+      });
+      const archivePath = path.join(tmp, "t3-named.zip");
+      createDittoArchive(appPath, archivePath);
+      const digest = await sha256File(archivePath);
+
+      let credCalled = false;
+      await expectRefusal(
+        () =>
+          signLocal(
+            {
+              forkName: "ck-ade",
+              tag: "ck-ade-v0.1.16",
+              archivePath,
+              expectedSha256: digest,
+              outputDir: path.join(tmp, "out"),
+              repo: repoDir,
+              allowlistPath: ALLOWLIST_PATH,
+            },
+            makeMockSigningDeps({
+              loadCredentials: async () => {
+                credCalled = true;
+                throw new Error("must not read credentials when brand marks are present");
+              },
+            }),
+          ),
+        "BRAND_MARKS_PRESENT",
+      );
+      assert.equal(credCalled, false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
