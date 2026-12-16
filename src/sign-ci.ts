@@ -431,7 +431,7 @@ export async function signCi(options: SignCiOptions, deps: SignCiDeps = {}): Pro
     baseDisallowed.push({ role: "workflow actor", login: options.runActor });
   }
 
-  // Step 3: Check signing Environment approvals against both dispatcher and actor.
+  // Step 3: Require a human approval in the signing Environment; only reject self-approval when requireSecondApprover is true.
   const approvals = await gh.getRunApprovals({
     owner: signerCoords.owner,
     repo: signerCoords.repo,
@@ -441,7 +441,7 @@ export async function signCi(options: SignCiOptions, deps: SignCiDeps = {}): Pro
   verifyTwoPersonApproval({
     approvals,
     environmentName,
-    disallowedLogins: baseDisallowed,
+    disallowedLogins: fork.requireSecondApprover ? baseDisallowed : [],
   });
 
   // Step 4: Mint a fork-scoped GitHub App installation token (actions:read, contents:write) and always revoke on exit.
@@ -508,9 +508,11 @@ export async function signCi(options: SignCiOptions, deps: SignCiDeps = {}): Pro
     const approvers = verifyTwoPersonApproval({
       approvals,
       environmentName,
-      disallowedLogins: disallowed,
+      disallowedLogins: fork.requireSecondApprover ? disallowed : [],
     });
-    log(`[verify] two-person approval confirmed (approvers=${approvers.join(",")}, dispatcher=${options.dispatcher})`);
+    log(
+      `[verify] approval confirmed (approvers=${approvers.join(",")}, dispatcher=${options.dispatcher}, requireSecondApprover=${fork.requireSecondApprover})`,
+    );
 
     // Step 7: Verify tag resolves to the exact commit built by the fork run AND sits on the fork's default branch.
     const tagCommitSha = await gh.resolveTagCommit({

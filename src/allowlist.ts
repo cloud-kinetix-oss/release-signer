@@ -12,6 +12,7 @@ export interface ForkConfig {
   readonly tagPattern: string;
   readonly tagPrefix: string;
   readonly localOnly: boolean;
+  readonly requireSecondApprover: boolean;
   readonly releaseWorkflow: string | null;
   readonly artifactName: string | null;
   readonly entitlements: readonly string[];
@@ -41,6 +42,7 @@ const ALLOWED_FORK_KEYS = new Set([
   "tagPattern",
   "tagPrefix",
   "localOnly",
+  "requireSecondApprover",
   "releaseWorkflow",
   "artifactName",
   "entitlements",
@@ -139,6 +141,17 @@ export function parseAllowlist(yamlText: string): Allowlist {
       localOnly = entry.localOnly;
     }
 
+    let requireSecondApprover = false;
+    if (entry.requireSecondApprover !== undefined) {
+      if (typeof entry.requireSecondApprover !== "boolean") {
+        throw new SignerRefusalError(
+          "ALLOWLIST_INVALID",
+          `${ctx}.requireSecondApprover must be a boolean`,
+        );
+      }
+      requireSecondApprover = entry.requireSecondApprover;
+    }
+
     let releaseWorkflow: string | null = null;
     let artifactName: string | null = null;
     if (!localOnly) {
@@ -211,6 +224,7 @@ export function parseAllowlist(yamlText: string): Allowlist {
       tagPattern,
       tagPrefix,
       localOnly,
+      requireSecondApprover,
       releaseWorkflow,
       artifactName,
       entitlements,

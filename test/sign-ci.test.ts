@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { describe, it } from "node:test";
 import { promisify } from "node:util";
 import { parse as parseYaml } from "yaml";
-import { loadAllowlist } from "../src/allowlist.ts";
+import { loadAllowlist, parseAllowlist } from "../src/allowlist.ts";
 import { SignerRefusalError, type RefusalCode } from "../src/errors.ts";
 import type { FetchLike } from "../src/github.ts";
 import {
@@ -601,83 +601,147 @@ describe("sign-ci refusals (mocked GitHub API, every violation fails by name)", 
     );
   });
 
-  it("refuses self-approval against dispatcher, runActor, and fork tag pusher with SELF_APPROVAL", async () => {
-    // Case 1: Approver equals dispatcher (different letter case).
-    const mock1 = createMockGitHub({
+  it("defaults missing requireSecondApprover to false and allows self-approval while still requiring a human approval click", async () => {
+    const allowlist = loadAllowlist(ALLOWLIST_PATH);
+    assert.equal(allowlist.forks["ck-ade"]?.requireSecondApprover, false);
+    assert.equal(allowlist.forks["signer-selftest"]?.requireSecondApprover, false);
+
+    // Non-boolean requireSecondApprover must be refused with ALLOWLIST_INVALID.
+    const rawYaml = fs.readFileSync(ALLOWLIST_PATH, "utf8");
+    const badYaml = rawYaml.replace(
+      "    artifactName: unsigned-mac-arm64-app",
+      '    artifactName: unsigned-mac-arm64-app\n    requireSecondApprover: "yes"',
+    );
+    assert.throws(
+      () => parseAllowlist(badYaml),
+      (err: unknown) => err instanceof SignerRefusalError && err.code === "ALLOWLIST_INVALID",
+    );
+
+    // With default requireSecondApprover=false, one maintainer can tag, dispatch, and approve.
+    const mockSelf = createMockGitHub({
+      runActor: "solo-maintainer",
+      runTriggeringActor: "solo-maintainer",
       approvals: [
         {
           environments: [{ name: "signing" }],
           state: "approved",
-          user: { login: "Tagger-One", type: "User" },
+          user: { login: "Solo-Maintainer", type: "User" },
         },
       ],
     });
-    await expectRefusal(
-      () =>
-        signCi(
-          makeBaseOptions(mock1.innerArchiveSha256, { dispatcher: "tagger-one" }),
-          makeStubPipelineDeps({ fetchImpl: mock1.fetchImpl }),
-        ),
-      "SELF_APPROVAL",
+    const res = await signCi(
+      makeBaseOptions(mockSelf.innerArchiveSha256, {
+        dispatcher: "solo-maintainer",
+        runActor: "solo-maintainer",
+      }),
+      makeStubPipelineDeps({ fetchImpl: mockSelf.fetchImpl }),
     );
+    assert.deepEqual(res.approvers, ["Solo-Maintainer"]);
+    assert.equal(mockSelf.recorded.tokenRevokedCount, 1);
 
-    // Case 2: Approver equals original GITHUB_ACTOR even when dispatcher differs.
-    const mockActor = createMockGitHub({
-      approvals: [
-        {
-          environments: [{ name: "signing" }],
-          state: "approved",
-          user: { login: "orig-actor", type: "User" },
-        },
-      ],
-    });
+    // Zero approvals (e.g. admin bypass) is STILL refused with APPROVAL_MISSING even when requireSecondApprover=false.
+    const mockEmpty = createMockGitHub({ approvals: [] });
     await expectRefusal(
       () =>
         signCi(
-          makeBaseOptions(mockActor.innerArchiveSha256, {
-            dispatcher: "other-dispatcher",
-            runActor: "orig-actor",
-          }),
-          makeStubPipelineDeps({ fetchImpl: mockActor.fetchImpl }),
-        ),
-      "SELF_APPROVAL",
-    );
-
-    // Case 3: Dispatcher is someone else, but approver is the fork tag pusher.
-    const mock2 = createMockGitHub({
-      runTriggeringActor: "reviewer-two",
-      runActor: "reviewer-two",
-      approvals: [
-        {
-          environments: [{ name: "signing" }],
-          state: "approved",
-          user: { login: "reviewer-two", type: "User" },
-        },
-      ],
-    });
-    await expectRefusal(
-      () =>
-        signCi(
-          makeBaseOptions(mock2.innerArchiveSha256, {
-            dispatcher: "third-person",
-            runActor: "third-person",
-          }),
-          makeStubPipelineDeps({ fetchImpl: mock2.fetchImpl }),
-        ),
-      "SELF_APPROVAL",
-    );
-    assert.equal(mock2.recorded.tokenRevokedCount, 1);
-
-    // Case 4: No approval at all (e.g. admin bypass).
-    const mock3 = createMockGitHub({ approvals: [] });
-    await expectRefusal(
-      () =>
-        signCi(
-          makeBaseOptions(mock3.innerArchiveSha256),
-          makeStubPipelineDeps({ fetchImpl: mock3.fetchImpl }),
+          makeBaseOptions(mockEmpty.innerArchiveSha256),
+          makeStubPipelineDeps({ fetchImpl: mockEmpty.fetchImpl }),
         ),
       "APPROVAL_MISSING",
     );
+  });
+
+  it("refuses self-approval against dispatcher, runActor, and fork tag pusher with SELF_APPROVAL when requireSecondApprover is true", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-two-person-"));
+    const twoPersonAllowlist = path.join(tmp, "allowlist.yml");
+    const rawYaml = fs.readFileSync(ALLOWLIST_PATH, "utf8").replace(
+      "    artifactName: unsigned-mac-arm64-app",
+      "    artifactName: unsigned-mac-arm64-app\n    requireSecondApprover: true",
+    );
+    fs.writeFileSync(twoPersonAllowlist, rawYaml, "utf8");
+
+    try {
+      // Case 1: Approver equals dispatcher (different letter case).
+      const mock1 = createMockGitHub({
+        approvals: [
+          {
+            environments: [{ name: "signing" }],
+            state: "approved",
+            user: { login: "Tagger-One", type: "User" },
+          },
+        ],
+      });
+      await expectRefusal(
+        () =>
+          signCi(
+            makeBaseOptions(mock1.innerArchiveSha256, {
+              dispatcher: "tagger-one",
+              allowlistPath: twoPersonAllowlist,
+            }),
+            makeStubPipelineDeps({ fetchImpl: mock1.fetchImpl }),
+          ),
+        "SELF_APPROVAL",
+      );
+
+      // Case 2: Approver equals original GITHUB_ACTOR even when dispatcher differs.
+      const mockActor = createMockGitHub({
+        approvals: [
+          {
+            environments: [{ name: "signing" }],
+            state: "approved",
+            user: { login: "orig-actor", type: "User" },
+          },
+        ],
+      });
+      await expectRefusal(
+        () =>
+          signCi(
+            makeBaseOptions(mockActor.innerArchiveSha256, {
+              dispatcher: "other-dispatcher",
+              runActor: "orig-actor",
+              allowlistPath: twoPersonAllowlist,
+            }),
+            makeStubPipelineDeps({ fetchImpl: mockActor.fetchImpl }),
+          ),
+        "SELF_APPROVAL",
+      );
+
+      // Case 3: Dispatcher is someone else, but approver is the fork tag pusher.
+      const mock2 = createMockGitHub({
+        runTriggeringActor: "reviewer-two",
+        runActor: "reviewer-two",
+        approvals: [
+          {
+            environments: [{ name: "signing" }],
+            state: "approved",
+            user: { login: "reviewer-two", type: "User" },
+          },
+        ],
+      });
+      await expectRefusal(
+        () =>
+          signCi(
+            makeBaseOptions(mock2.innerArchiveSha256, {
+              dispatcher: "third-person",
+              runActor: "third-person",
+              allowlistPath: twoPersonAllowlist,
+            }),
+            makeStubPipelineDeps({ fetchImpl: mock2.fetchImpl }),
+          ),
+        "SELF_APPROVAL",
+      );
+      assert.equal(mock2.recorded.tokenRevokedCount, 1);
+
+      // Case 4: Distinct second approver succeeds when requireSecondApprover is true.
+      const mockOk = createMockGitHub();
+      const okRes = await signCi(
+        makeBaseOptions(mockOk.innerArchiveSha256, { allowlistPath: twoPersonAllowlist }),
+        makeStubPipelineDeps({ fetchImpl: mockOk.fetchImpl }),
+      );
+      assert.deepEqual(okRes.approvers, ["reviewer-two"]);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   it("refuses private fork with PRIVATE_FORK and revokes minted fork token", async () => {
