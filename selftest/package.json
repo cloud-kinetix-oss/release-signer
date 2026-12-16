@@ -1,0 +1,15 @@
+{
+  "name": "signer-selftest",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal unsigned Electron fixture for release-signer local signing self-tests",
+  "main": "main.js",
+  "packageManager": "pnpm@12.26.0",
+  "scripts": {
+    "build:app": "node build.mjs"
+  },
+  "devDependencies": {
+    "@electron/packager": "20.3.1",
+    "electron": "45.7.0"
+  }
+}

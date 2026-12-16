@@ -15,6 +15,7 @@
   "scripts": {
     "sign-local": "node src/cli.ts",
     "sign-ci": "node src/cli-ci.ts",
+    "selftest": "./bin/selftest",
     "refresh:forbidden-assets": "node scripts/refresh-forbidden-assets.ts",
     "test": "node --test test/*.test.ts",
     "typecheck": "tsc --noEmit"

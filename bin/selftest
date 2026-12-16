@@ -1,0 +1,127 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+VERSION="${1:-0.1.0}"
+TAG="selftest-v${VERSION}"
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/release-signer-selftest.XXXXXX")"
+WATCHER_PID=""
+FAKE_HOME=""
+
+cleanup() {
+  if [[ -n "${WATCHER_PID}" ]]; then
+    kill "${WATCHER_PID}" 2>/dev/null || true
+    wait "${WATCHER_PID}" 2>/dev/null || true
+  fi
+  if [[ -n "${FAKE_HOME}" && -d "${FAKE_HOME}" ]]; then
+    command rm -rf "${FAKE_HOME}"
+  fi
+  command rm -rf "${TMP_DIR}"
+}
+trap cleanup EXIT INT TERM
+
+echo "[selftest] installing pinned selftest dependencies"
+pnpm --dir "${REPO_ROOT}/selftest" install --frozen-lockfile --silent
+
+echo "[selftest] building unsigned Electron arm64 app (version=${VERSION})"
+APP_PATH="$(node "${REPO_ROOT}/selftest/build.mjs" --out "${TMP_DIR}/build" --version "${VERSION}")"
+
+ARCHIVE_PATH="${TMP_DIR}/signer-selftest-unsigned.zip"
+ditto -c -k --keepParent "${APP_PATH}" "${ARCHIVE_PATH}"
+ARCHIVE_SHA="$(shasum -a 256 "${ARCHIVE_PATH}" | awk '{print $1}')"
+echo "[selftest] archived ${APP_PATH} (sha256=${ARCHIVE_SHA})"
+
+HEAD_COMMIT="$(git -C "${REPO_ROOT}" rev-parse HEAD)"
+TAG_REPO="${TMP_DIR}/tag-repo.git"
+git init --bare "${TAG_REPO}" >/dev/null 2>&1
+git -C "${TAG_REPO}" fetch --depth=1 "${REPO_ROOT}" "${HEAD_COMMIT}" >/dev/null 2>&1
+git -C "${TAG_REPO}" tag -a "${TAG}" FETCH_HEAD -m "signer selftest ${TAG}"
+
+PROBE_LOG="${TMP_DIR}/export-probe.log"
+PROBE_OUT="${TMP_DIR}/export-probe.p12"
+(
+  # Poll for the ephemeral temporary keychain created during sign-local and attempt to export its key.
+  for _ in $(seq 1 600); do
+    LIVE_KC="$(security list-keychains -d user | sed -nE 's/^[[:space:]]*"([^"]*release-signer-[^"]*\.keychain-db)"/\1/p' | head -n 1 || true)"
+    if [[ -n "${LIVE_KC}" && -f "${LIVE_KC}" ]]; then
+      set +e
+      ERR_MSG="$(/usr/bin/security export -k "${LIVE_KC}" -t identities -f pkcs12 -P "selftest-probe" -o "${PROBE_OUT}" 2>&1)"
+      EXP_RC=$?
+      set -e
+      printf 'KEYCHAIN=%s\nEXIT_CODE=%s\nOUTPUT=%s\n' "${LIVE_KC}" "${EXP_RC}" "${ERR_MSG}" > "${PROBE_LOG}"
+      exit 0
+    fi
+    /bin/sleep 0.25
+  done
+) &
+WATCHER_PID=$!
+
+OUT_DIR="${TMP_DIR}/signed-out"
+"${REPO_ROOT}/bin/sign-local" \
+  --fork signer-selftest \
+  --tag "${TAG}" \
+  --archive "${ARCHIVE_PATH}" \
+  --sha256 "${ARCHIVE_SHA}" \
+  --repo "${TAG_REPO}" \
+  --commit "${HEAD_COMMIT}" \
+  --output "${OUT_DIR}"
+
+if [[ -n "${WATCHER_PID}" ]]; then
+  kill "${WATCHER_PID}" 2>/dev/null || true
+  wait "${WATCHER_PID}" 2>/dev/null || true
+  WATCHER_PID=""
+fi
+
+echo "[selftest] === verifying live keychain non-extractability probe ==="
+if [[ ! -f "${PROBE_LOG}" ]]; then
+  echo "[selftest] ERROR: non-extractability probe did not observe temporary keychain during run" >&2
+  exit 1
+fi
+cat "${PROBE_LOG}"
+PROBE_RC="$(awk -F= '/^EXIT_CODE=/ {print $2}' "${PROBE_LOG}")"
+if [[ "${PROBE_RC}" == "0" || -f "${PROBE_OUT}" ]]; then
+  echo "[selftest] ERROR: security export unexpectedly succeeded!" >&2
+  exit 1
+fi
+
+echo "[selftest] === verifying temporary keychain was deleted ==="
+if security list-keychains -d user | grep -q "release-signer-"; then
+  echo "[selftest] ERROR: temporary keychain still present in user search list" >&2
+  exit 1
+fi
+echo "TEMP_KEYCHAIN_CLEANUP=OK"
+
+DMG_PATH="${OUT_DIR}/Signer-Selftest-${VERSION}-arm64.dmg"
+ZIP_PATH="${OUT_DIR}/Signer-Selftest-${VERSION}-arm64.zip"
+MANIFEST_PATH="${OUT_DIR}/latest-mac.yml"
+
+echo "[selftest] === verifying SHA256SUMS and latest-mac.yml ==="
+(cd "${OUT_DIR}" && shasum -a 256 -c SHA256SUMS)
+ACTUAL_ZIP_SHA512="$(openssl dgst -sha512 -binary "${ZIP_PATH}" | base64)"
+MANIFEST_ZIP_SHA512="$(cd "${REPO_ROOT}" && node --input-type=module -e 'import fs from "node:fs"; import { parse } from "yaml"; console.log(parse(fs.readFileSync(process.argv[1], "utf8")).sha512);' "${MANIFEST_PATH}")"
+echo "ACTUAL_ZIP_SHA512=${ACTUAL_ZIP_SHA512}"
+echo "MANIFEST_ZIP_SHA512=${MANIFEST_ZIP_SHA512}"
+test "${ACTUAL_ZIP_SHA512}" = "${MANIFEST_ZIP_SHA512}"
+echo "LATEST_MAC_SHA512=OK"
+
+echo "[selftest] === verifying signed DMG and stapler ==="
+codesign --verify --strict --verbose=2 "${DMG_PATH}"
+xcrun stapler validate "${DMG_PATH}"
+
+echo "[selftest] === verifying unpacked signed .app, spctl, and stapler ==="
+UNPACK_DIR="${TMP_DIR}/verify-unpack"
+mkdir -p "${UNPACK_DIR}"
+ditto -x -k "${ZIP_PATH}" "${UNPACK_DIR}"
+SIGNED_APP="${UNPACK_DIR}/Signer Selftest.app"
+codesign --verify --deep --strict --verbose=2 "${SIGNED_APP}"
+spctl -a -vvv -t exec "${SIGNED_APP}"
+xcrun stapler validate "${SIGNED_APP}"
+
+echo "[selftest] === launching signed .app with throwaway HOME ==="
+FAKE_HOME="$(mktemp -d "${TMPDIR:-/tmp}/selftest-home.XXXXXX")"
+LAUNCH_OUT="$(HOME="${FAKE_HOME}" "${SIGNED_APP}/Contents/MacOS/Signer Selftest" --selftest-exit)"
+echo "LAUNCH_OUTPUT=${LAUNCH_OUT}"
+echo "${LAUNCH_OUT}" | grep -q "SELFTEST_READY"
+echo "[selftest] ALL CHECKS PASSED"
