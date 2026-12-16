@@ -144,6 +144,16 @@ Outputs written to `--output`:
 - `latest-mac.yml` (`electron-updater` manifest with base64 SHA-512 of the final `.zip` and `.dmg`)
 - `SHA256SUMS` (SHA-256 digests of the `.dmg`, `.zip`, and `latest-mac.yml`)
 
+### Local Self-Test (`bin/selftest`)
+
+To prove real Developer ID signing, Apple notarization, stapling, non-extractable temporary keychain import (`-x`), and hardened-runtime launch end to end without depending on any fork, run:
+
+```bash
+./bin/selftest
+```
+
+This builds the minimal Electron fixture in [`selftest/`](./selftest/) (its own pinned `pnpm-lock.yaml`, zero T3 assets), packs it with `ditto`, runs `sign-local` against the `localOnly: true` `signer-selftest` entry (`com.cloudkinetix.signer-selftest`, `selftest-v*`, refused in CI mode with `LOCAL_ONLY_FORK`), verifies `security export` is refused against the live temporary keychain, validates `codesign`, `spctl`, `stapler`, `latest-mac.yml`, `SHA256SUMS`, and a throwaway-`HOME` launch, and cleans up all temporary files.
+
 ## Adding a Fork
 
 1. Open a pull request to `main` adding an entry under `forks:` in [`allowlist.yml`](./allowlist.yml):

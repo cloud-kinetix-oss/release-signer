@@ -444,6 +444,53 @@ async function expectRefusal(fn: () => Promise<unknown>, expectedCode: RefusalCo
 }
 
 describe("sign-ci refusals (mocked GitHub API, every violation fails by name)", () => {
+  it("refuses local-only signer-selftest entry in CI mode with LOCAL_ONLY_FORK before any API call", async () => {
+    let apiCalled = false;
+    const failFetch: FetchLike = async () => {
+      apiCalled = true;
+      throw new Error("must not call GitHub API for local-only fork");
+    };
+
+    await expectRefusal(
+      () =>
+        signCi(
+          makeBaseOptions("a".repeat(64), {
+            forkName: "signer-selftest",
+            tag: "selftest-v0.1.0",
+          }),
+          makeStubPipelineDeps({ fetchImpl: failFetch }),
+        ),
+      "LOCAL_ONLY_FORK",
+    );
+
+    await expectRefusal(
+      () =>
+        verifyDispatchAndBuildSummary(
+          {
+            forkName: "signer-selftest",
+            tag: "selftest-v0.1.0",
+            forkRunId: 555,
+            expectedSha256: "a".repeat(64),
+            dispatcher: "dispatch-user",
+            workflowContext: {
+              ref: "refs/heads/main",
+              eventName: "workflow_dispatch",
+              sha: SIGNER_SHA,
+              workflowSha: SIGNER_SHA,
+              workflowRef: "cloud-kinetix-oss/release-signer/.github/workflows/sign.yml@refs/heads/main",
+              signerRepo: "cloud-kinetix-oss/release-signer",
+              expectedMainSha: SIGNER_SHA,
+              runAttempt: 1,
+            },
+            allowlistPath: ALLOWLIST_PATH,
+          },
+          { fetchImpl: failFetch },
+        ),
+      "LOCAL_ONLY_FORK",
+    );
+    assert.equal(apiCalled, false);
+  });
+
   it("matches ck-ade's real artifact name unsigned-mac-arm64-app and refuses mismatched names", async () => {
     const allowlist = loadAllowlist(ALLOWLIST_PATH);
     assert.equal(allowlist.forks["ck-ade"]?.artifactName, "unsigned-mac-arm64-app");

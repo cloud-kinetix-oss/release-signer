@@ -421,6 +421,50 @@ describe("sign-local refusals (each fails by name before reading credentials)", 
     }
   });
 
+  it("refuses a ck-ade archive submitted as signer-selftest with BUNDLE_ID_MISMATCH", DARWIN_ONLY, async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-selftest-cross-"));
+    try {
+      const repoDir = path.join(tmp, "selftest-repo");
+      createLocalForkRepo({ repoDir, tag: "selftest-v0.1.0" });
+
+      const appStage = path.join(tmp, "stage");
+      const appPath = makeFakeAppBundle({
+        parentDir: appStage,
+        bundleId: "com.cloudkinetix.ade",
+        version: "0.1.0",
+      });
+      const archivePath = path.join(tmp, "ck-ade-as-selftest.zip");
+      createDittoArchive(appPath, archivePath);
+      const digest = await sha256File(archivePath);
+
+      let credCalled = false;
+      await expectRefusal(
+        () =>
+          signLocal(
+            {
+              forkName: "signer-selftest",
+              tag: "selftest-v0.1.0",
+              archivePath,
+              expectedSha256: digest,
+              outputDir: path.join(tmp, "out"),
+              repo: repoDir,
+              allowlistPath: ALLOWLIST_PATH,
+            },
+            makeMockSigningDeps({
+              loadCredentials: async () => {
+                credCalled = true;
+                throw new Error("must not load credentials");
+              },
+            }),
+          ),
+        "BUNDLE_ID_MISMATCH",
+      );
+      assert.equal(credCalled, false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("refuses escaping symlinks inside the .app bundle with BUNDLE_SYMLINK_ESCAPE", DARWIN_ONLY, async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rs-test-symlink-"));
     try {
