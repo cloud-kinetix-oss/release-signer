@@ -27,8 +27,9 @@ When operating in public CI mode:
 
 - Deployments to the `signing` Environment are restricted to `main` (protected by a two-person PR ruleset) with administrator bypass disabled, and `sign.yml` disables dependency caching.
 - The workflow checks its own `github.ref`, workflow SHA, and `github.run_attempt == 1` (`RERUN_NOT_ALLOWED`) before accessing secrets.
-- Both `verify_dispatch` (before approval) and `sign` verify `GET /repos/{fork}/compare/{head_sha}...{default_branch}` returns `ahead` or `identical` (`COMMIT_NOT_ON_DEFAULT_BRANCH`).
-- The signer verifies the approval actor against the workflow dispatcher, `GITHUB_ACTOR`, and fork tag pusher (`triggering_actor` / `actor`) and refuses self-approval (`SELF_APPROVAL`).
+- Both `verify_dispatch` (before approval) and `sign` verify `GET /repos/{fork}/compare/{head_sha}...{default_branch}` returns `ahead` or `identical` (`COMMIT_NOT_ON_DEFAULT_BRANCH`), ensuring only reviewed default-branch commits are signed.
+- By default (`requireSecondApprover: false`), one maintainer may tag, dispatch, and approve their own signing run as a deliberate confirmation (`APPROVAL_MISSING` still blocks missing or bot approvals). Releases remain protected by key isolation in `release-signer`, reviewed `main`-only commit ancestry, protected release tags, and the public build and approval record.
+- When `requireSecondApprover: true` is enabled on a fork (recommended for a larger team, a customer requirement, or after an incident — alongside GitHub's "Prevent self-review" on the `signing` Environment), the signer additionally verifies the approver is distinct from the workflow dispatcher, `GITHUB_ACTOR`, and fork tag pusher (`triggering_actor` / `actor`), refusing self-approval (`SELF_APPROVAL`).
 - Private forks are refused (`PRIVATE_FORK`) because tag protection rulesets require public repositories on GitHub Free.
 - The temporary keychain imports keys via stdin (`security -i`) as non-extractable (`-x`) limited to `/usr/bin/codesign`, signing secrets are scrubbed from `process.env`, and the fork installation token is revoked via `DELETE /installation/token` on exit.
 - Draft GitHub Releases remain drafts until a human re-verifies the draft's uploaded assets against the signed `SHA256SUMS` and publishes manually.
@@ -81,7 +82,7 @@ If the Developer ID private key or `.p12` password is ever suspected of exposure
 
 ### Break-Glass Signing
 
-When CI mode's two-person approval cannot complete because one approver is unavailable for an urgent security release:
+When CI mode is unavailable (for example, during a GitHub Actions outage, or while `requireSecondApprover: true` is enabled and no second reviewer is reachable for an urgent security release):
 
 1. The available maintainer builds and verifies the release locally using `sign-local` on a trusted Mac.
 2. Record the break-glass event (commit SHA, tag, artifact `SHA256SUMS`, reason, and timestamp) in the release notes and the team's operations log so the second maintainer can audit it afterward.
