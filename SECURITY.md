@@ -17,8 +17,9 @@ Before any signing credential is accessed, `release-signer` verifies:
 3. **Archive integrity:** The unsigned `.app` archive matches the expected SHA-256 digest before extraction.
 4. **Archive safety:** Zip entries are checked for absolute paths and `..` traversal before `ditto` extraction; extracted `.app` bundles are walked with `lstat` to block any symlink resolving outside the `.app` root.
 5. **Bundle identity & architecture:** `Contents/Info.plist` is parsed via `plutil` and `CFBundleIdentifier` must equal the allowlisted `bundleId`; the main executable must exist and include `arm64`.
-6. **Zero fork code execution:** No fork checkout, build script, `package.json`, or `electron-builder` config is ever read or executed.
-7. **Signer-owned entitlements:** Entitlements are rendered solely from `allowlist.yml`. After signing with hardened runtime, embedded entitlements are read back via `codesign -d --entitlements - --xml` and verified to match `allowlist.yml` exactly.
+6. **Trademark / brand gate (`BRAND_MARKS_PRESENT`):** Every icon file in `Contents/Resources` (`.icns`, `.png`, `.ico`, `.svg`, plus embedded `.icns` chunks) is checked against `brand/forbidden-assets.sha256` (unioned with additive-only per-fork `extraForbiddenAssetHashes`), and bundle names, display name, executable, and bundle ID are checked for `"T3"` before any signing secret is read.
+7. **Zero fork code execution:** No fork checkout, build script, `package.json`, or `electron-builder` config is ever read or executed.
+8. **Signer-owned entitlements:** Entitlements are rendered solely from `allowlist.yml`. After signing with hardened runtime, embedded entitlements are read back via `codesign -d --entitlements - --xml` and verified to match `allowlist.yml` exactly.
 
 ### Additional CI Mode Controls
 

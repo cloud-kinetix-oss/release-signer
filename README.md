@@ -29,7 +29,11 @@ Both modes share the exact same verification, signing, notarization, and packagi
    - Every pre-signing check runs before any signing credential is loaded.
    - Both modes import the `.p12` into a freshly created temporary keychain (`0600`) and never write to the login keychain. Local mode deletes it on exit/signal; CI mode deletes it both in-process and in a workflow `if: always()` step.
 
-4. **Fail closed, by name.**
+4. **No upstream T3 brand marks.**
+   - Before any credential is accessed, both local and CI modes check every icon in `Contents/Resources` (including `.icns` containers and embedded `.icns` image chunks) against [`brand/forbidden-assets.sha256`](./brand/forbidden-assets.sha256) (plus any additive `extraForbiddenAssetHashes` configured per fork in `allowlist.yml`) and check bundle metadata (`bundle directory`, `CFBundleName`, `CFBundleDisplayName`, `CFBundleExecutable`, `CFBundleIdentifier`) for `"T3"`. Any match is refused with `REFUSED [BRAND_MARKS_PRESENT]`.
+   - Per-fork `allowlist.yml` overrides (`extraForbiddenAssetHashes`) may only add SHA-256 hashes, never remove base hashes. Refresh base hashes with `pnpm refresh:forbidden-assets -- --repo <upstream-repo> --ref v0.1.16`.
+
+5. **Fail closed, by name.**
    - Every policy or verification refusal exits with code `2` and prints `REFUSED [<CODE>]: <reason>`.
 
 ## Scope & Current Limitations
